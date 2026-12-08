@@ -719,6 +719,36 @@ def test_impact_names_records_dependents_surfaces_and_unlabeled(tmp_path: Path) 
     assert json.loads(impact.as_json(service, found))["records"] == ["shop/calc/net", "shop/calc/rate"]
 
 
+THRESHOLDS = "limits:\n  low: 0.1\n  high: 0.9\n  rate: 0.2  # spec: calc/rate\n"
+
+
+def test_impact_lists_idless_changed_lines_of_watched_non_python_files(tmp_path: Path) -> None:
+    svc, docs = setup(tmp_path, **{"app/thresholds.yaml": THRESHOLDS, "config/thresholds.yaml": THRESHOLDS})
+    service = open_service(svc, docs)[0]
+    lines = {"app/thresholds.yaml": {2, 3, 4}, "config/thresholds.yaml": {2}}
+
+    found = impact.impact(service, lines)
+    text = impact.report(service, found)
+
+    assert found.unlabeled_lines == ["app/thresholds.yaml:2", "app/thresholds.yaml:3"]
+    assert found.touched == {"calc": {"rate": ["app/thresholds.yaml:4"]}}
+    assert "### Changed watched files without a label (under `watch`)" in text
+    assert "- `app/thresholds.yaml:2`" in text and "app/thresholds.yaml:4`" not in text.split("without a label (under `watch`)")[-1]
+    assert "config/thresholds.yaml" not in text
+    assert json.loads(impact.as_json(service, found))["unlabeled_lines"] == found.unlabeled_lines
+
+
+def test_impact_does_not_list_the_binding_file_as_a_watched_file(tmp_path: Path) -> None:
+    binding = json.loads(json.dumps(BINDING))
+    binding["domains"]["calc"]["watch"] = [""]
+    svc, docs = setup(tmp_path, binding=binding)
+    service = open_service(svc, docs)[0]
+
+    found = impact.impact(service, {"spec-binding.yaml": {1}})
+
+    assert found.binding_changed and found.unlabeled_lines == []
+
+
 def test_shipped_example_passes_the_norm_check(capsys: pytest.CaptureFixture[str]) -> None:
     repo = Path(__file__).resolve().parents[3]
 

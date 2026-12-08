@@ -69,7 +69,8 @@ domains:
     principles:
       <id>: {tests: todo}
     exclude: [<id>, …]                # active records another service implements
-    watch: [<path prefix>, …]         # impact: changed unlabelled functions here are listed
+    watch: [<path prefix>, …]         # impact lists, under these prefixes, changed unlabelled functions in code
+                                      # and changed lines of other files (a threshold YAML) that name no record
     probes: <path>                    # probe registry (below), optional
     golden:                           # reference set (below), optional
       file: <path>
