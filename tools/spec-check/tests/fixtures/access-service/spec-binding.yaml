@@ -1,0 +1,11 @@
+docs:
+  repo: acme/docs
+  sha: DOCS_SHA
+product: example
+service: invoices
+paths:
+  code: [app]
+  tests: [checks]
+domains:
+  access:
+    watch: [app/]

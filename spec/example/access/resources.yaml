@@ -1,0 +1,5 @@
+# Resources of the example access rules and the actions on them. Fields: spec/profiles/access.md.
+
+- id: invoice
+  name: Invoice
+  actions: [read, edit]

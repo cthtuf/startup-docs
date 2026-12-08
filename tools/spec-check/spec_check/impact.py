@@ -1,0 +1,147 @@
+"""`spec-check impact --base <ref>`: which norm records a diff of the service touches.
+
+Touched = a changed Python function carries a code label; a changed line of another file carries a label or a
+`spec:` tag; a changed line of spec-binding.yaml sits under a record's key. The report then follows the profile:
+dependents, surfaces, tests. Changed functions without a label under the domain's `watch` paths are listed
+separately: the reviewer decides whether a number outside the norm changed.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import labels as lab
+from .service import DomainContext, Service
+
+_FILE = re.compile(r"^\+\+\+ b/(.+)$")
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_KEY = re.compile(r"^(\s*)([A-Za-z0-9_.-]+):")
+
+
+def changed_lines(diff: str) -> dict[str, set[int]]:
+    """New-side line numbers per file from `git diff --unified=0`; a pure deletion counts as the line before it."""
+    found: dict[str, set[int]] = defaultdict(set)
+    path = None
+    for line in diff.splitlines():
+        if file := _FILE.match(line):
+            path = file.group(1)
+        elif (hunk := _HUNK.match(line)) and path is not None:
+            start, count = int(hunk.group(1)), int(hunk.group(2) or 1)
+            found[path].update(range(start, start + max(count, 1)))
+    return dict(found)
+
+
+def git_diff(root: Path, base: str) -> str:
+    """Diff of the working tree against the merge base with `base`: committed and uncommitted changes."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout  # noqa: S603,S607
+
+    return git("diff", "--unified=0", git("merge-base", base, "HEAD").strip())
+
+
+@dataclass
+class Impact:
+    touched: dict[str, dict[str, list[str]]] = field(default_factory=dict)  # domain → id → refs
+    unlabeled: list[str] = field(default_factory=list)
+    binding_changed: bool = False
+    docs_sha_changed: bool = False
+
+
+def _binding_ids(text: str, lines: set[int], known: set[str]) -> set[str]:
+    """Record ids whose binding entries contain a changed line: the nearest enclosing key that is a record id."""
+    rows = text.splitlines()
+    out = set()
+    for n in lines:
+        i = min(n, len(rows)) - 1
+        indent = None
+        while i >= 0:
+            m = _KEY.match(rows[i])
+            if m and (indent is None or len(m.group(1)) < indent):
+                if m.group(2) in known:
+                    out.add(m.group(2))
+                    break
+                indent = len(m.group(1))
+                if indent == 0:
+                    break
+            i -= 1
+    return out
+
+
+def impact(service: Service, lines: dict[str, set[int]]) -> Impact:
+    root = service.binding.root
+    out = Impact()
+    decorators = frozenset(n for c in service.contexts for n in c.plugin.DECORATORS)
+    labelled: set[tuple[str, str]] = set()
+    by_domain: dict[str, dict[str, list[str]]] = {c.domain: defaultdict(list) for c in service.contexts}
+    known = {c.domain: {r.id for r in c.norm.records} for c in service.contexts}
+    owner = {n: c.domain for c in service.contexts for n in (*c.plugin.DECORATORS, *c.plugin.MARKERS)}
+    for path, changed in sorted(lines.items()):
+        file = root / path
+        if not file.is_file():
+            continue
+        text = file.read_text(encoding="utf-8", errors="replace")
+        if path == lab.BINDING_FILE:
+            out.binding_changed = True
+            rows = text.splitlines()
+            out.docs_sha_changed = any(n <= len(rows) and re.match(r"^\s+sha:", rows[n - 1]) for n in changed)
+            for c in service.contexts:
+                for rid in _binding_ids(text, changed, known[c.domain]):
+                    by_domain[c.domain][rid].append(lab.BINDING_FILE)
+            continue
+        if path.endswith(".py"):
+            for fn in lab.functions(root, path, decorators):
+                if not changed & set(range(fn.first, fn.last + 1)):
+                    continue
+                for label in fn.labels:
+                    by_domain[owner[label.name]][label.id].append(label.ref)
+                    labelled.add((path, fn.name))
+                if not fn.labels:
+                    for c in service.contexts:
+                        if any(path.startswith(w) for w in c.block.get("watch") or []):
+                            out.unlabeled.append(f"{path}::{fn.name}")
+                            break
+        rows = text.splitlines()
+        for n in sorted(changed):
+            if n > len(rows):
+                continue
+            line = rows[n - 1]
+            for domain, rid in lab.spec_tags_in(line):
+                if domain in by_domain:
+                    by_domain[domain][rid].append(f"{path}:{n}")
+            if path.endswith(".py"):
+                continue  # Python labels come from the functions above
+            for rid in lab.candidate_ids(line) - {i for _, i in lab.spec_tags_in(line)}:
+                for c in service.contexts:
+                    if rid in known[c.domain] and f"{path}:{n}" not in by_domain[c.domain][rid]:
+                        by_domain[c.domain][rid].append(f"{path}:{n}")
+    out.touched = {d: {k: sorted(set(v)) for k, v in ids.items()} for d, ids in by_domain.items() if ids}
+    out.unlabeled = sorted(set(out.unlabeled))
+    return out
+
+
+def report(service: Service, found: Impact) -> str:
+    parts = ["## Norm impact", ""]
+    if found.docs_sha_changed:
+        parts += [f"The pinned docs revision changed (`docs.sha`): the whole norm of {service.binding.product} may differ.", ""]
+    elif found.binding_changed:
+        parts += ["`spec-binding.yaml` changed.", ""]
+    for ctx in service.contexts:
+        parts += ctx.plugin.impact_lines(ctx, found.touched.get(ctx.domain, {}))
+    parts += ["### Changed functions without a label (under `watch`)", "", *([f"- `{r}`" for r in found.unlabeled] or ["- none"]), ""]
+    return "\n".join(parts)
+
+
+def as_json(service: Service, found: Impact) -> str:
+    refs = sorted(f"{service.binding.product}/{d}/{rid}" for d, ids in found.touched.items() for rid in ids)
+    return json.dumps({"records": refs, "unlabeled": found.unlabeled, "binding_changed": found.binding_changed,
+                       "docs_sha_changed": found.docs_sha_changed}, indent=2) + "\n"
+
+
+def ctx_of(service: Service, domain: str) -> DomainContext | None:
+    return next((c for c in service.contexts if c.domain == domain), None)

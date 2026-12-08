@@ -1,0 +1,6 @@
+# Subjects of the example access rules: roles and actors. Fields: spec/profiles/access.md.
+
+- id: member
+  name: Organization member
+- id: accountant
+  name: Accountant

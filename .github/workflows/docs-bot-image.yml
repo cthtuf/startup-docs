@@ -1,0 +1,53 @@
+name: docs-bot-image
+
+# Builds the doc-bot container and pushes it to the instance's registry; the instance's infra then
+# references the tag. Runs only in the repo that hosts the bot (variable DOCS_BOT_HOME=true).
+#
+# Variables: DOCS_BOT_REGISTRY (registry host for docker login), DOCS_BOT_REGISTRY_USERNAME,
+#            DOCS_BOT_IMAGE (full image name without a tag, e.g. <registry>/<namespace>/docs-bot),
+#            CD_RUNNER (JSON array of runner labels; default ubuntu-latest).
+# Secret:    DOCS_BOT_REGISTRY_PASSWORD (password / token / service-account key of the registry).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'bot/**'
+      - '.github/workflows/docs-bot-image.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Image tag (default: commit SHA)'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-push:
+    if: ${{ vars.DOCS_BOT_HOME == 'true' }}
+    runs-on: ${{ vars.CD_RUNNER && fromJSON(vars.CD_RUNNER) || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve tag
+        id: t
+        env:
+          IMAGE: ${{ vars.DOCS_BOT_IMAGE }}
+        run: |
+          if [ -z "$IMAGE" ]; then echo "::error::variable DOCS_BOT_IMAGE is not set"; exit 1; fi
+          echo "tag=${{ inputs.tag || github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to the registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.DOCS_BOT_REGISTRY }}
+          username: ${{ vars.DOCS_BOT_REGISTRY_USERNAME }}
+          password: ${{ secrets.DOCS_BOT_REGISTRY_PASSWORD }}
+
+      - name: Build & push
+        env:
+          IMG: ${{ vars.DOCS_BOT_IMAGE }}:${{ steps.t.outputs.tag }}
+        run: |
+          docker build -t "$IMG" ./bot
+          docker push "$IMG"
+          echo "Pushed $IMG"

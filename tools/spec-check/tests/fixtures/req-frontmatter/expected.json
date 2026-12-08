@@ -1,0 +1,146 @@
+{
+  "colon-in-title.md": {
+    "id": "REQ-4",
+    "title": "Silence: a banner, not a toast",
+    "status": "active",
+    "domain": "Notifications",
+    "products": [
+      "example"
+    ],
+    "body": "**MUST:** w",
+    "meta": {
+      "id": "REQ-4",
+      "title": "Silence: a banner, not a toast",
+      "status": "active",
+      "domain": "Notifications",
+      "products": [
+        "example"
+      ]
+    }
+  },
+  "crlf.md": {
+    "id": "REQ-7",
+    "title": "Windows line ends: CRLF",
+    "status": "active",
+    "domain": "",
+    "products": [
+      "example"
+    ],
+    "body": "**MUST:** y",
+    "meta": {
+      "id": "REQ-7",
+      "title": "Windows line ends: CRLF",
+      "status": "active",
+      "products": [
+        "example"
+      ]
+    }
+  },
+  "empty-id.md": null,
+  "item-before-any-key.md": {
+    "id": "REQ-9",
+    "title": "",
+    "status": "active",
+    "domain": "",
+    "products": [
+      "example",
+      "all"
+    ],
+    "body": "",
+    "meta": {
+      "id": "REQ-9",
+      "status": "active",
+      "products": [
+        "example",
+        "all"
+      ]
+    }
+  },
+  "lists.md": {
+    "id": "REQ-6",
+    "title": "Lists",
+    "status": "proposed",
+    "domain": "",
+    "products": [
+      "example",
+      "all",
+      "other"
+    ],
+    "body": "Body without a blank line.",
+    "meta": {
+      "id": "REQ-6",
+      "title": "Lists",
+      "status": "proposed",
+      "products": [
+        "example",
+        "all",
+        "other"
+      ],
+      "decisions": [
+        "https://tracker.example.com/d/1",
+        "b, c",
+        "spaced"
+      ],
+      "verified_by": [],
+      "gaps": [
+        "a",
+        "b"
+      ],
+      "nested": [
+        [
+          "a"
+        ],
+        "b"
+      ],
+      "tags": "[x",
+      "products_block": [
+        "one",
+        "two"
+      ]
+    }
+  },
+  "no-front-matter.md": null,
+  "no-id.md": null,
+  "quotes-and-comments.md": {
+    "id": "REQ-5",
+    "title": "Quoted: with # a hash",
+    "status": "active",
+    "domain": "Single: quoted",
+    "products": [],
+    "body": "**MUST:** x",
+    "meta": {
+      "id": "REQ-5",
+      "title": "Quoted: with # a hash",
+      "domain": "Single: quoted",
+      "status": "Active",
+      "owner": "a#b",
+      "source": "https://tracker.example.com/page#frag",
+      "open": "\"no closing quote",
+      "empty_quotes": "",
+      "supersedes": "",
+      "superseded_by": ""
+    }
+  },
+  "scalar-products-and-overrides.md": {
+    "id": "REQ-8",
+    "title": "Second title wins",
+    "status": "deprecated",
+    "domain": "",
+    "products": [
+      "example"
+    ],
+    "body": "**MUST:** z",
+    "meta": {
+      "id": "REQ-8",
+      "title": "Second title wins",
+      "status": "DEPRECATED",
+      "products": "example",
+      "decisions": [
+        "two"
+      ],
+      "meta": "",
+      "x-key_1": "dash and underscore"
+    }
+  },
+  "unclosed.md": null
+}

@@ -1,0 +1,1339 @@
+// PR review path for the doc-bot. Two triggers land here (both via handleReviewGate → reviewGateDecision):
+//   • pull_request(opened/reopened/synchronize/ready_for_review) — review on EVERY commit pushed to a PR
+//     (rc.onCommit, default on); `synchronize` is the per-commit signal.
+//   • workflow_run(completed, success) of the repo's gate CI workflow — the legacy "review after green CI".
+// From there: resolve the PR(s) at the head SHA, load the repo's REVIEW.md overlay (from the BASE branch, so a
+// PR can't rewrite its own review rules), build grounding material (diff + whole changed files from a clone at
+// head), ask the LLM for a strict-JSON verdict under the three-lens contract (contract.md from review.contractSource), and post a
+// PR review (approve / request_changes / comment) + an optional check-run (review.checkName). Reuses the card
+// path's makeLlm / withRepoClone / readChangedFiles / repoSizeKB / buildDiffText unchanged.
+//
+// Every review (not only the review command) is grounded on the PR thread — earlier bot reviews, their inline
+// findings and the humans' replies (PRIOR REVIEW & DISCUSSION) — so an answered point is not raised again.
+// The verdict then passes three steps before posting (fewer needless human calls):
+//   1. escalateFindings (pure) — `comment` with a real finding (blocker/major ≥ minConfidence; any inline one
+//      on a plan) → `request_changes`: a fixable finding goes to the author, not to a human;
+//   2. verifyBlockingFindings (verify-prompt.md) — a skeptic refutes weak `request_changes` findings;
+//   3. verifyHumanCall (verify-human-prompt.md) — a skeptic checks that a remaining `comment` is a GENUINE
+//      question for a human; if not → `approve` (no findings) or `request_changes` (findings). Fail-open.
+//
+// Loop-safety by construction: the pull_request trigger accepts ONLY the four content actions above — never
+// `review_requested` (which our own requestReviewers emits), `labeled`, `edited`, … — and both triggers skip
+// bot senders / bot-authored PRs and dedupe on "a bot review already exists for this head SHA" (so if both a
+// synchronize and a workflow_run fire for one SHA, only the first posts). Card commits are `[skip ci]` and land
+// on the doc-bot/card branch → they never produce a reviewable PR event.
+//
+// Fork-sync PRs (head `sync/upstream-*`, opened by the dev-sync-forks skill) carry code that was already reviewed in
+// the upstream repo. By default (review.sync off, review.syncApprove on) they are APPROVED without an LLM call
+// (syncApproveOnePull) — trust by branch prefix alone, an owner's decision. syncApprove off → skipped as before;
+// review.sync on → full review like any PR. The review command on a sync PR is always a full review.
+//
+// Base-merge re-approval (baseMergeOnePull, base-merge.mjs): a push that only merged the base branch into a
+// head the bot already approved is approved again without an LLM call. Automatic triggers only — the review command
+// and plan mode always get a full review; switch off per repo with <prefix>REVIEW_BASE_MERGE_APPROVE=false (vars.prefix).
+//
+// LLM unavailable (LlmError from makeLlm): a terminal refusal (401/402/403) or the last queue attempt of a
+// transient one does not end in a silent DLQ — the PR gets ONE comment per head with the
+// `<!-- <brand.marker>:llm-unavailable -->` marker (the develop skill reads it) and the message is acknowledged.
+
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { withRepoClone } from './clone.mjs';
+import { installationToken } from './github-app.mjs';
+import { isSyncBranch, sameOrg } from './repo-settings.mjs';
+import { baseMergeDecision, baseMergeApproveBody } from './base-merge.mjs';
+import {
+  gh, buildDiffText, fileContent, defaultBranch, repoSizeKB, readChangedFiles, readNamedFiles, gatherReuseIndex,
+  listPullFiles, getPull, getCommit, compare, openPullsForSha, listReviews, listIssueComments, listReviewComments, createReview,
+  createCheckRun, createIssueComment, requestReviewers, claimReview, releaseReview, LlmError,
+} from './core.mjs';
+import { span } from './telemetry.mjs';
+import { planGate, parseAcTable, acCoverage, planRefOf, scanAcTags } from './ac.mjs';
+import { loadBinding, loadNormSlice, touchedCandidates, renderNormSection, BINDING_FILE } from './norm.mjs';
+import { t, fillPrompt, verdictLines, VERDICT_PREFIX } from './i18n.mjs';
+import { CONFIG, brand } from './config.mjs';
+
+// The review command when review.command is not set (config.json ships the same value).
+export const DEFAULT_COMMAND = '/docs-review';
+const configuredCommand = (cfg = CONFIG) => cfg.review?.command || DEFAULT_COMMAND;
+
+// The code-review system prompt is NOT baked into the image: it is the shared review contract that the
+// `dev-self-review` skill also applies (review.contractSource — e.g. the dev plugin's dev-self-review/references/contract.md), loaded
+// per review by loadReviewContract — one source, so the bot and the self-review can't drift apart again.
+// The plan-review path uses a DIFFERENT system prompt (architecture/fit, not code) — see plan-review-prompt.md.
+// The answer language ({{OUTPUT_LANGUAGE}}) and the verdict lines are filled in by fillPrompt — from PLATFORM_LOCALE.
+const PLAN_SYSTEM = fillPrompt(readFileSync(new URL('./plan-review-prompt.md', import.meta.url), 'utf8').trim());
+// The adversarial-verify pass (a skeptical 2nd reviewer that refutes weak findings) — see verify-prompt.md.
+const VERIFY_SYSTEM = fillPrompt(readFileSync(new URL('./verify-prompt.md', import.meta.url), 'utf8').trim());
+// The human-call check (is a `comment` verdict a GENUINE question for a human?) — see verify-human-prompt.md.
+const VERIFY_HUMAN_SYSTEM = fillPrompt(readFileSync(new URL('./verify-human-prompt.md', import.meta.url), 'utf8').trim());
+
+// Is a review contract configured at all? review.contractSource null (the template default) = no code review:
+// code PRs are skipped with a logged reason, plan review (its own prompt) still works. Pure.
+export function contractConfigured(cfg) {
+  const c = cfg.review?.contractSource;
+  return !!(c && (c.repo || c.path));
+}
+
+// Where the review contract lives: review.contractSource {repo, path, ref}; ref null = the repo's default
+// branch. A half-configured source (repo without path) THROWS. Pure, so the config shape is unit-tested.
+export function resolveContractSource(cfg) {
+  const c = cfg.review?.contractSource || {};
+  if (!c.repo || !c.path) {
+    throw new Error('review.contractSource not configured (need repo + path) — cannot load the review contract');
+  }
+  return { repo: c.repo, path: c.path, ref: c.ref || null };
+}
+
+// A contract without its output section can't produce a parseable verdict — fail loud here instead of a
+// chain of «LLM returned non-JSON» retries after someone breaks contract.md.
+const CONTRACT_ANCHORS = ['## Output', '"verdict"'];
+export function checkContract(text, where) {
+  if (!text || !text.trim()) throw new Error(`review contract ${where} is missing or empty`);
+  const missing = CONTRACT_ANCHORS.filter((a) => !text.includes(a));
+  if (missing.length) throw new Error(`review contract ${where} has no ${missing.join(', ')} — refusing to review with a broken contract`);
+  return text.trim();
+}
+
+// Load the contract for ONE review. THROWS on any failure: the queue redelivers, a persistent
+// break lands in the DLQ — never a review under empty or stale rules. `source` (repo@ref + blob sha) goes into
+// the logged result, so every verdict says which version of the rules produced it. `deps` exists for tests.
+export async function loadReviewContract({ cfg, appId, appKey, deps = {} }) {
+  const tokenFor = deps.tokenFor || ((repo) => installationToken(appId, appKey, repo));
+  const src = resolveContractSource(cfg);
+  const token = await tokenFor(src.repo);
+  const ref = src.ref || (await defaultBranch(token, src.repo));
+  const where = `${src.repo}/${src.path}@${ref}`;
+  const r = await gh(token, `/repos/${src.repo}/contents/${encodeURI(src.path)}?ref=${encodeURIComponent(ref)}`);
+  const text = r?.content ? Buffer.from(r.content, 'base64').toString('utf8') : null;
+  return { system: fillPrompt(checkContract(text, where)), source: `${src.repo}@${ref} blob=${r?.sha}` };
+}
+
+// Merge global review defaults (config.review) with the per-repo override (cfg.repos[x].review — built from
+// the repo/org bot variables (vars.prefix) by repo-settings.mjs; a repo without overrides gets the defaults).
+export function resolveReviewCfg(cfg, repoName) {
+  const g = cfg.review || {};
+  const r = (cfg.repos?.[repoName] || {}).review || {};
+  const pick = (k, d) => r[k] ?? g[k] ?? d;
+  return {
+    enabled: pick('enabled', false),
+    mode: pick('mode', 'code'),                // 'code' => diff+changed-files review; 'plan' => review docs/plans/*.md against the architecture
+    onCommit: pick('onCommit', true),          // review on EVERY commit (pull_request synchronize/opened/reopened/ready_for_review); false => CI-gated only
+    ciWorkflow: pick('ciWorkflow', 'CI'),
+    reviewFile: pick('reviewFile', 'REVIEW.md'),
+    checkName: pick('checkName', null),        // null => no check-run (Soft model); "docs-review" => Hybrid
+    minConfidence: pick('minConfidence', 80),
+    maxComments: pick('maxComments', 30),
+    ownersFile: pick('ownersFile', '.github/CODEOWNERS'),
+    admins: pick('admins', []),
+    sync: pick('sync', false),                 // review fork-sync PRs (head `sync/upstream-*`)? default no: upstream already reviewed it
+    syncApprove: pick('syncApprove', true),    // with sync off: auto-approve such PRs without an LLM (true) or skip them (false)
+    syncBranchPrefix: pick('syncBranchPrefix', 'sync/upstream'),
+    baseMergeApprove: pick('baseMergeApprove', true), // re-approve a push that only merged the base into an approved head, without an LLM
+    product: pick('product', null),            // requirements/<product>/ besides requirements/all/ (<prefix>PRODUCT variable)
+    botLogin: g.botLogin ?? null,
+  };
+}
+
+const isBot = (type, login, botLogin) =>
+  type === 'Bot' || (!!login && (login.endsWith('[bot]') || (botLogin && login === botLogin)));
+
+// Normalize a workflow_run / pull_request event into the fields the gate needs. Pure.
+export function normalizeEvent(event, payload) {
+  if (event === 'workflow_run') {
+    const wr = payload.workflow_run || {};
+    return {
+      kind: 'workflow_run',
+      action: payload.action,
+      repoName: payload.repository?.name,
+      owner: payload.repository?.owner?.login,
+      headRef: wr.head_branch,
+      workflowName: wr.name,
+      triggerEvent: wr.event,
+      conclusion: wr.conclusion,
+      headSha: wr.head_sha,
+      prRefs: (wr.pull_requests || []).map((p) => ({ number: p.number, baseRef: p.base?.ref })),
+      senderType: payload.sender?.type,
+      senderLogin: payload.sender?.login,
+    };
+  }
+  if (event === 'pull_request') {
+    const pr = payload.pull_request || {};
+    return {
+      kind: 'pull_request',
+      action: payload.action,
+      repoName: payload.repository?.name,
+      owner: payload.repository?.owner?.login,
+      headRef: pr.head?.ref,
+      headSha: pr.head?.sha,
+      prRefs: [{ number: pr.number, baseRef: pr.base?.ref }],
+      senderType: payload.sender?.type,
+      senderLogin: payload.sender?.login,
+    };
+  }
+  return { kind: 'other', event };
+}
+
+// pull_request actions that put (new) reviewable code at the PR head. `synchronize` = a commit was pushed to
+// the PR branch → this is the "review on every commit" signal; opened/reopened/ready_for_review cover first
+// open and draft→ready. Every OTHER action (labeled, edited, assigned, and crucially `review_requested`, which
+// our own requestReviewers emits) is ignored so the bot never re-triggers itself.
+const PR_REVIEW_ACTIONS = new Set(['opened', 'reopened', 'synchronize', 'ready_for_review']);
+
+// Decide whether to review for this event. Pure — returns {ok, reason, ...}. Two independent triggers:
+//   • pull_request(one of PR_REVIEW_ACTIONS) — review on every commit (rc.onCommit, default on);
+//   • workflow_run(completed, success) of the gate CI workflow — the legacy "review after green CI".
+// Both require a repo of cfg.org with review enabled, a non-bot sender and a head SHA; downstream dedup on head
+// SHA means if both fire for one commit only the first posts a review. A fork-sync head branch (with rc.sync
+// off) is either auto-approved ({syncApprove:true}, rc.syncApprove — on the pull_request trigger regardless of
+// rc.onCommit) or skipped.
+export function reviewGateDecision({ event, payload, cfg }) {
+  const n = normalizeEvent(event, payload);
+
+  if (n.kind === 'pull_request') {
+    if (!PR_REVIEW_ACTIONS.has(n.action)) return { ok: false, reason: `pull_request action ${n.action || 'none'} is not a review trigger` };
+    const repoName = n.repoName;
+    if (!repoName || !sameOrg(n.owner, cfg.org)) return { ok: false, reason: `repo ${n.owner}/${repoName} outside org ${cfg.org}` };
+    const rc = resolveReviewCfg(cfg, repoName);
+    if (!rc.enabled) return { ok: false, reason: `review disabled for ${repoName}` };
+    const sync = !rc.sync && isSyncBranch(n.headRef, rc.syncBranchPrefix);
+    if (sync && !rc.syncApprove) return { ok: false, reason: `fork sync PR (${n.headRef}) — review.sync off` };
+    if (!sync && !rc.onCommit) return { ok: false, reason: `on-commit review disabled for ${repoName} (CI-gated only)` };
+    if (isBot(n.senderType, n.senderLogin, rc.botLogin)) return { ok: false, reason: 'bot sender (loop-guard)' };
+    if (!n.headSha) return { ok: false, reason: 'no head sha on PR' };
+    return passGate(sync, repoName, rc, n);
+  }
+
+  if (n.kind === 'workflow_run') {
+    if (n.action !== 'completed') return { ok: false, reason: `workflow_run action ${n.action}` };
+    const repoName = n.repoName;
+    if (!repoName || !sameOrg(n.owner, cfg.org)) return { ok: false, reason: `repo ${n.owner}/${repoName} outside org ${cfg.org}` };
+    const rc = resolveReviewCfg(cfg, repoName);
+    if (!rc.enabled) return { ok: false, reason: `review disabled for ${repoName}` };
+    const sync = !rc.sync && isSyncBranch(n.headRef, rc.syncBranchPrefix);
+    if (sync && !rc.syncApprove) return { ok: false, reason: `fork sync PR (${n.headRef}) — review.sync off` };
+    if (n.triggerEvent !== 'pull_request') return { ok: false, reason: `CI run event ${n.triggerEvent} (not a PR run)` };
+    if (n.workflowName !== rc.ciWorkflow) return { ok: false, reason: `workflow "${n.workflowName}" != gate "${rc.ciWorkflow}"` };
+    if (n.conclusion !== 'success') return { ok: false, reason: `CI conclusion ${n.conclusion}` };
+    if (isBot(n.senderType, n.senderLogin, rc.botLogin)) return { ok: false, reason: 'bot sender (loop-guard)' };
+    if (!n.headSha) return { ok: false, reason: 'no head sha on run' };
+    return passGate(sync, repoName, rc, n);
+  }
+
+  return { ok: false, reason: `event ${n.kind || event} is not a review trigger` };
+}
+
+const passGate = (sync, repoName, rc, n) => (sync
+  ? { ok: true, reason: 'sync-approve', syncApprove: true, repoName, rc, n }
+  : { ok: true, reason: 'review', repoName, rc, n });
+
+export function reviewDedupKey(repoName, prNumber, headSha) {
+  return `${repoName}#${prNumber}@${headSha}`;
+}
+
+// Has an automated (bot) review already landed for this exact head SHA? Pure over the reviews list.
+export function alreadyReviewed(reviews, headSha, botLogin) {
+  return (reviews || []).some((r) => r.commit_id === headSha && isBot(r.user?.type, r.user?.login, botLogin));
+}
+
+// Defensive parse. A correctly-configured reasoning backend returns the chain-of-thought in a separate
+// `reasoning_content` field and the JSON in `content` (which makeLlm reads) — but a bare vLLM without a
+// reasoning parser leaks `<think>…</think>` inline into `content`, and providers sometimes wrap the JSON
+// in a ```json fence. DeepSeek's json_object mode can also return an empty string. Strip and tolerate.
+export function parseReviewJson(content) {
+  const p = parseLooseJson(content);
+  return p && p.verdict ? p : null;
+}
+
+// --- Verdict helpers: the final "Verdict: …" line, what counts as a finding ---
+// The contract (contract.md / plan-review-prompt.md) makes the summary END with one of these lines, matching
+// the verdict. Whenever the bot changes the verdict itself, it rewrites that line so they never disagree.
+// The lines are in PLATFORM_LOCALE (i18n.mjs); the Russian ones are parsed by shipit.sh and the dev-plugin skills.
+export const VERDICT_LINE = verdictLines();
+
+// Replace the summary's trailing "Verdict: …" line with the one for `verdict`; `note` (one line) goes right
+// before it. A summary without the line gets it appended. Pure.
+export function setVerdictLine(summary, verdict, note = '') {
+  const lines = String(summary || '').replace(/\s+$/, '').split('\n');
+  if (VERDICT_PREFIX.test(lines.at(-1))) lines.pop();
+  const body = lines.join('\n').replace(/\s+$/, '');
+  const tail = [note, VERDICT_LINE[verdict]].filter(Boolean).join('\n');
+  return body ? `${body}\n\n${tail}` : tail;
+}
+
+// The verdict GitHub will actually get (same rules as mapVerdictToGithub): unknown → comment, and an
+// ambiguous approve is never posted as approve. Pure.
+export function effectiveVerdict(parsed) {
+  const v = ['approve', 'request_changes', 'comment'].includes(parsed?.verdict) ? parsed.verdict : 'comment';
+  return parsed?.ambiguous && v === 'approve' ? 'comment' : v;
+}
+
+// An inline comment that will actually be posted: anchored (path + integer line) and ≥ minConfidence.
+const isPostable = (c, minConfidence) => !!c && !!c.path && Number.isInteger(c.line) && (c.confidence ?? 0) >= minConfidence;
+
+// A FINDING — something the author must fix: a postable comment with severity blocker|major (code review,
+// contract.md). Plan findings carry no severity (plan-review-prompt.md) → every postable plan comment counts.
+export function isFinding(c, { minConfidence = 80, isPlan = false } = {}) {
+  if (!isPostable(c, minConfidence)) return false;
+  return isPlan || ['blocker', 'major'].includes(String(c.severity || '').toLowerCase());
+}
+const hasFindings = (parsed, opts) => (parsed.comments || []).some((c) => isFinding(c, opts));
+
+// Finding ⇒ request_changes, deterministically. A `comment` verdict that carries a real finding hands the
+// author a fixable problem as a «human decision» — send it as request_changes instead (ambiguous cleared,
+// the verdict line rewritten). A human question the LLM raised stays in the summary (`review.humanQuestionAfterFixes`)
+// and in needs_human_reason (resurfaces if verify refutes every finding). Runs BEFORE
+// verifyBlockingFindings so the escalated findings face the skeptic like any request_changes. Pure.
+export function escalateFindings(parsed, { minConfidence = 80, isPlan = false } = {}) {
+  if (effectiveVerdict(parsed) !== 'comment' || !hasFindings(parsed, { minConfidence, isPlan })) return parsed;
+  const reason = String(parsed.needs_human_reason || '').trim();
+  const note = reason ? t('review.humanQuestionAfterFixes', { reason }) : '';
+  return { ...parsed, verdict: 'request_changes', ambiguous: false, escalated: true, summary: setVerdictLine(parsed.summary, 'request_changes', note) };
+}
+
+// Strip a leaked <think> block / ```json fence (reasoning backends, DeepSeek) and JSON.parse; null on failure.
+function parseLooseJson(content) {
+  const cleaned = String(content ?? '')
+    .replace(/^\s*<think>[\s\S]*?<\/think>\s*/i, '')
+    .replace(/^\s*```(?:json)?\s*/i, '')
+    .replace(/\s*```\s*$/i, '')
+    .trim();
+  if (!cleaned) return null;
+  try {
+    const p = JSON.parse(cleaned);
+    return p && typeof p === 'object' ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+// --- Adversarial verify pass (a skeptical 2nd reviewer refutes weak findings; cuts false positives) ---
+// Parse the verify JSON ({keep:[ids], drop:[{id,why}]}). Same strip/tolerance as parseReviewJson.
+export function parseVerifyJson(content) {
+  const p = parseLooseJson(content);
+  return p && Array.isArray(p.drop) ? p : null;
+}
+
+// Apply a verify result: drop the refuted findings (by index id). If ALL blocking findings are refuted,
+// downgrade request_changes → comment + ambiguous (the verdict line follows). The human-call check
+// (verifyHumanCall) then decides whether that comment really needs a human. Pure.
+export function applyVerifyResult(parsed, verify) {
+  const drop = new Set((verify.drop || []).map((d) => d.id));
+  const kept = (parsed.comments || []).filter((_, i) => !drop.has(i));
+  const out = { ...parsed, comments: kept };
+  if (parsed.verdict === 'request_changes' && !kept.length) {
+    out.verdict = 'comment';
+    out.ambiguous = true;
+    out.needs_human_reason = out.needs_human_reason || t('review.allFindingsRefuted');
+    out.summary = setVerdictLine(parsed.summary, 'comment');
+  }
+  return out;
+}
+
+// I/O: run the verify pass ONLY on a request_changes verdict that has inline comments (the blockers) — so it
+// costs +1 call only when there is something to block on. Fail-OPEN: a null/failed verify keeps the original
+// findings (never silently drop a real review because the 2nd pass hiccuped).
+async function verifyBlockingFindings({ llm, cfg, parsed, material }) {
+  if (cfg.review?.verify === false) return parsed;
+  if (parsed.verdict !== 'request_changes') return parsed;
+  const comments = parsed.comments || [];
+  if (!comments.length) return parsed;
+  const list = comments
+    .map((c, i) => `[${i}] ${c.path || '?'}:${c.line ?? '?'} (conf ${c.confidence ?? '?'}) — ${String(c.body || '').replace(/\s+/g, ' ').slice(0, 400)}`)
+    .join('\n');
+  const verify = parseVerifyJson(await llm(VERIFY_SYSTEM, `${material}\n\n--- FINDINGS TO VERIFY (rule on each by id) ---\n${list}`));
+  if (!verify) return parsed;
+  return applyVerifyResult(parsed, verify);
+}
+
+// --- Human-call check (a skeptic decides whether a `comment` verdict is a GENUINE question for a human) ---
+// Parse {"genuine": bool, "why": "<RU>"}; anything else → null (fail-open: the comment stays). Pure.
+export function parseHumanVerifyJson(content) {
+  const p = parseLooseJson(content);
+  return p && typeof p.genuine === 'boolean' ? p : null;
+}
+
+// Apply the check: genuine → unchanged (marked humanCall:'genuine'); not genuine → approve (no findings) or
+// request_changes (findings remain), ambiguous cleared, `review.humanCallDismissed` (<why>) + the
+// matching verdict line. Only a `comment` verdict is touched. Pure.
+export function applyHumanVerifyResult(parsed, res, { minConfidence = 80, isPlan = false } = {}) {
+  if (!res || effectiveVerdict(parsed) !== 'comment') return parsed;
+  if (res.genuine) return { ...parsed, humanCall: 'genuine' };
+  const verdict = hasFindings(parsed, { minConfidence, isPlan }) ? 'request_changes' : 'approve';
+  const why = String(res.why || '').replace(/\s+/g, ' ').trim() || t('review.noExplanation');
+  return {
+    ...parsed, verdict, ambiguous: false, needs_human_reason: null, humanCall: 'dismissed',
+    summary: setVerdictLine(parsed.summary, verdict, t('review.humanCallDismissed', { why })),
+  };
+}
+
+// I/O: run the check on a remaining `comment` verdict (+1 cheap verifyLlm call). Input = the review material
+// (incl. the PRIOR REVIEW & DISCUSSION thread) + the PR description + the reviewer's summary, its
+// needs_human_reason and its findings. Fail-OPEN: an LLM error or an unparseable answer keeps the comment.
+// Off with review.verifyHuman=false; review.verify=false turns off both skeptic passes.
+export async function verifyHumanCall({ llm, cfg, parsed, material, prDescription = '', minConfidence = 80, isPlan = false }) {
+  if (cfg.review?.verify === false || cfg.review?.verifyHuman === false) return parsed;
+  if (effectiveVerdict(parsed) !== 'comment') return parsed;
+  const list = (parsed.comments || [])
+    .filter((c) => isPostable(c, minConfidence))
+    .map((c, i) => `[${i}] ${c.path}:${c.line} (${c.severity || (isPlan ? 'plan' : '?')}, conf ${c.confidence ?? '?'}) — ${String(c.body || '').replace(/\s+/g, ' ').slice(0, 400)}`)
+    .join('\n');
+  const user = `${material}${prDescription ? prDescriptionSection(prDescription) : ''}` +
+    `\n\n--- FIRST REVIEWER'S SUMMARY ---\n${parsed.summary || '(empty)'}` +
+    `\n\n--- NEEDS_HUMAN_REASON (the question the first reviewer wants a human to answer) ---\n${parsed.needs_human_reason || '(empty)'}` +
+    `\n\n--- FIRST REVIEWER'S INLINE FINDINGS (above the confidence threshold) ---\n${list || '(none)'}`;
+  let res = null;
+  try {
+    res = parseHumanVerifyJson(await llm(VERIFY_HUMAN_SYSTEM, user));
+  } catch (e) {
+    console.warn(`verifyHumanCall: LLM failed, keeping the comment verdict (${e?.message || e})`);
+  }
+  return applyHumanVerifyResult(parsed, res, { minConfidence, isPlan });
+}
+
+const PR_BODY_CAP = 6000; // chars of the PR description given to the reviewer and the human-call check
+
+// The PR title + body, capped. The contract treats decisions recorded in the PR body as closed and asks for
+// evidence there (terraform plan, the counterpart of a coordinated bump) — so the reviewer must see it. Pure.
+export function prDescriptionOf(pr) {
+  return `${pr?.title || ''}\n\n${String(pr?.body || '').slice(0, PR_BODY_CAP)}`.trim();
+}
+const prDescriptionSection = (d) => `\n\n--- PR DESCRIPTION (title + body, written by the author) ---\n${d || '(empty)'}`;
+
+const VERDICT_TO_EVENT = { approve: 'APPROVE', request_changes: 'REQUEST_CHANGES', comment: 'COMMENT' };
+
+// Map the LLM verdict to a GitHub review payload + check-run conclusion. Pure. Drops low-confidence and
+// malformed inline comments, caps their count, and never auto-approves an ambiguous review.
+export function mapVerdictToGithub(parsed, { minConfidence, maxComments }) {
+  const ambiguous = !!parsed.ambiguous;
+  const verdict = effectiveVerdict(parsed);
+  const kept = (parsed.comments || [])
+    .filter((c) => isPostable(c, minConfidence))
+    .slice(0, maxComments)
+    .map((c) => {
+      const out = { path: c.path, line: c.line, side: c.side === 'LEFT' ? 'LEFT' : 'RIGHT', body: c.body || '' };
+      if (Number.isInteger(c.start_line) && c.start_line < c.line) {
+        out.start_line = c.start_line;
+        out.start_side = out.side;
+      }
+      return out;
+    });
+  const comments = verdict === 'approve' ? [] : kept; // an APPROVE carries only the summary
+  const conclusion = verdict === 'approve' ? 'success' : verdict === 'request_changes' ? 'failure' : 'neutral';
+  return { verdict, event: VERDICT_TO_EVENT[verdict], comments, conclusion, ambiguous };
+}
+
+// Minimal CODEOWNERS matcher: "pattern @owner…" lines, last match wins (GitHub semantics). Pure.
+export function ownersForPaths(ownersText, paths) {
+  const rules = (ownersText || '')
+    .split('\n')
+    .map((l) => l.replace(/#.*$/, '').trim())
+    .filter(Boolean)
+    .map((l) => {
+      const [pat, ...owners] = l.split(/\s+/);
+      return { re: codeownersGlobToRe(pat), owners: owners.filter((o) => o.startsWith('@')) };
+    });
+  const found = new Set();
+  for (const p of paths || []) {
+    let match = null;
+    for (const r of rules) if (r.re.test(p)) match = r; // last match wins
+    if (match) match.owners.forEach((o) => found.add(o.replace(/^@/, '')));
+  }
+  return [...found];
+}
+function codeownersGlobToRe(pattern) {
+  let p = pattern;
+  const anchored = p.startsWith('/');
+  if (anchored) p = p.slice(1);
+  const dirAll = p.endsWith('/') ? `${p}**` : p;
+  const re = dirAll
+    .split('/')
+    .map((seg) => (seg === '**' ? '.*' : seg.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*')))
+    .join('/');
+  return new RegExp((anchored ? '^' : '(^|/)') + re + (dirAll.endsWith('**') ? '' : '(/|$)'));
+}
+
+export function buildReviewUserMessage({ full, prNumber, baseRef, headSha, reviewMd, requirements, norm = '', acCheck = '', diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription }) {
+  const overlay = reviewMd
+    ? `--- REPO REVIEW.md (overlay; base branch ${baseRef}) ---\n${reviewMd}`
+    : '--- REPO REVIEW.md ---\n(none — apply the common contract only)';
+  const files = checkoutFiles ? `\n\n--- FULL CHANGED FILES (checkout at head) ---\n${checkoutFiles}` : '';
+  const reuse = reuseIndex
+    ? `\n\n--- REUSE INDEX (identifiers this PR INTRODUCES that ALREADY EXIST elsewhere in the repo — inspect for the reuse-over-reinvent lens; each hit is a candidate the PR may be duplicating) ---\n${reuseIndex}`
+    : '';
+  return `Repository: ${full} (PR #${prNumber}, base ${baseRef}, head ${String(headSha).slice(0, 12)})\n\n` +
+    `${overlay}${renderRequirementsSection(requirements)}${norm}${acCheck}${prDescriptionSection(prDescription)}${priorThreadSection(priorThread)}${reReviewSection(extraContext)}\n\n--- CODE DIFF ---\n${diffText}${files}${reuse}`;
+}
+
+// Earlier bot reviews + the human discussion on the PR (gathered on EVERY review) — so a repeat review builds
+// on the thread instead of re-raising points that were already answered.
+export function priorThreadSection(priorThread) {
+  return priorThread
+    ? '\n\n--- PRIOR REVIEW & DISCUSSION (earlier bot reviews on this PR, their inline findings and the humans\' replies; oldest first) ---\n' +
+      'Rules for this thread: do NOT raise again a point the thread already answered with a decision or a reference ' +
+      '(a merged plan, the owner\'s / a maintainer\'s reply) or a point that has since been fixed. On a repeat review ' +
+      '(an earlier bot review exists) judge primarily the DELTA since that review; re-raise an old point only if the ' +
+      'answer does not actually resolve it, and then say why.\n' +
+      `${priorThread}`
+    : '';
+}
+// A human's `<review.command> <text>` re-review request — the extra context / thing to re-check. Prioritize it.
+export function reReviewSection(extraContext) {
+  return extraContext ? `\n\n--- RE-REVIEW REQUEST (a human maintainer asked for another pass — address this SPECIFICALLY, in addition to the standard lenses) ---\n${extraContext}` : '';
+}
+
+// --- Product requirements (docs/requirements/<product>/REQ-n.md, format: requirements-mirror.md of the dev plugin) ---
+// Front matter is flat `key: value` (+ `[a, b]` / `- a` lists, `# comments`) — a tiny parser, no YAML dep. Pure.
+function fmValue(raw) {
+  let v = raw.trim();
+  if (/^["']/.test(v)) return v.replace(/^(["'])(.*)\1.*$/, '$2');
+  v = v.replace(/(^|\s+)#.*$/, '').trim();
+  if (v.startsWith('[') && v.endsWith(']')) return v.slice(1, -1).split(',').map((s) => fmValue(s)).filter(Boolean);
+  return v;
+}
+
+export function parseRequirementFile(text, path = '') {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(String(text || ''));
+  if (!m) return null;
+  const meta = {};
+  let last = null;
+  for (const line of m[1].split(/\r?\n/)) {
+    const item = /^\s+-\s+(.*)$/.exec(line) || /^-\s+(.*)$/.exec(line);
+    if (item && last) {
+      meta[last] = [...(Array.isArray(meta[last]) ? meta[last] : []), fmValue(item[1])];
+      continue;
+    }
+    const kv = /^([A-Za-z_][\w-]*)\s*:(.*)$/.exec(line);
+    if (!kv) continue;
+    last = kv[1];
+    meta[last] = fmValue(kv[2]);
+  }
+  if (!meta.id) return null;
+  const products = Array.isArray(meta.products) ? meta.products : meta.products ? [meta.products] : [];
+  return {
+    id: String(meta.id), title: meta.title || '', status: String(meta.status || '').toLowerCase(),
+    domain: meta.domain || '', products, path, body: m[2].trim(), meta,
+  };
+}
+
+// Only `status: active` binds; the product's own requirements first, then `all/`, each by REQ number. Pure.
+export function selectActiveRequirements(reqs, { product = null } = {}) {
+  const num = (id) => Number(/(\d+)/.exec(id)?.[1] ?? Infinity);
+  const own = (r) => (product && r.path.split('/').at(-2) === product ? 0 : 1);
+  return (reqs || []).filter((r) => r && r.status === 'active')
+    .sort((a, b) => own(a) - own(b) || num(a.id) - num(b.id) || a.id.localeCompare(b.id));
+}
+
+// requirements: null (feature off) or {error} → no section (the review runs as before); {items, source, maxBytes}
+// → the section, cut at maxBytes on a whole requirement. Pure.
+export function renderRequirementsSection(requirements) {
+  if (!requirements || requirements.error) return '';
+  const head = `\n\n--- PRODUCT REQUIREMENTS (active; source ${requirements.source}) ---\n`;
+  const items = requirements.items || [];
+  if (!items.length) return `${head}(none for this repo)`;
+  const cap = requirements.maxBytes ?? 24000;
+  const blocks = [];
+  let used = 0;
+  for (const r of items) {
+    const b = `### ${r.id} — ${r.title}${r.domain ? ` (${r.domain})` : ''}\n${r.body}\n`;
+    const size = Buffer.byteLength(b, 'utf8');
+    if (used + size > cap) break;
+    blocks.push(b);
+    used += size;
+  }
+  const omitted = items.length - blocks.length;
+  return `${head}${blocks.join('\n')}${omitted ? `\n[truncated: ${omitted} requirements omitted]` : ''}`.trimEnd();
+}
+
+// Span attribute review.requirements: undefined (off) | error | none | <count>. Pure.
+export function requirementsAttr(requirements) {
+  if (!requirements) return undefined;
+  if (requirements.error) return 'error';
+  return requirements.items?.length ? String(requirements.items.length) : 'none';
+}
+
+// I/O. Lists <path>/<product>/ and <path>/all/ of review.requirements.repo via the contents API (404 = no dir),
+// reads each REQ file; `items` are the active ones, `all` every parsed file. Off by default (review.requirements.enabled). THROWS on a GitHub failure — the caller
+// turns that into {error} and reviews without requirements (unlike the contract). `deps` exists for tests.
+export async function loadRequirements({ cfg, rc, appId, appKey, deps = {} }) {
+  const q = cfg.review?.requirements || {};
+  if (!q.enabled || !q.repo) return null;
+  const tokenFor = deps.tokenFor || ((repo) => installationToken(appId, appKey, repo));
+  const token = await tokenFor(q.repo);
+  const ref = q.ref || (await defaultBranch(token, q.repo));
+  const base = String(q.path || 'requirements').replace(/\/+$/, '');
+  // allProducts (the plan merge gate without a <prefix>PRODUCT): every product directory of the mirror.
+  let dirs = [...new Set([rc?.product, 'all'].filter(Boolean))];
+  if (q.allProducts && !rc?.product) {
+    const top = await gh(token, `/repos/${q.repo}/contents/${encodeURI(base)}?ref=${encodeURIComponent(ref)}`);
+    dirs = (Array.isArray(top) ? top : []).filter((e) => e.type === 'dir').map((e) => e.name);
+  }
+  const reqs = [];
+  for (const dir of dirs) {
+    const list = await gh(token, `/repos/${q.repo}/contents/${encodeURI(`${base}/${dir}`)}?ref=${encodeURIComponent(ref)}`);
+    const files = (Array.isArray(list) ? list : []).filter((e) => e.type === 'file' && /^REQ-[\w-]+\.md$/i.test(e.name));
+    for (const f of files) {
+      const r = parseRequirementFile(await fileContent(token, q.repo, f.path, ref), f.path);
+      if (r) reqs.push(r);
+    }
+  }
+  return {
+    items: selectActiveRequirements(reqs, { product: rc?.product }),
+    all: reqs, // every status — the plan merge gate tells «missing» from «not active»
+    source: `${q.repo.split('/').pop()}/${base}@${ref}`,
+    maxBytes: q.maxBytes ?? 24000,
+  };
+}
+
+async function gatherRequirements(args) {
+  try {
+    return await loadRequirements(args);
+  } catch (e) {
+    console.warn(`docs-bot: product requirements unavailable for ${args.rc?.product || 'all'} — reviewing without them: ${e.message}`);
+    return { error: e.message };
+  }
+}
+
+// --- Deterministic checks: the plan merge gate (plan PRs) and AC coverage (code PRs) — see ac.mjs ---
+// They are not the LLM's call: the bot computes them, shows them to the model as facts and enforces them after the
+// LLM pipeline (verify / human-call cannot undo them). Pure helpers below; the I/O wrappers follow the orchestration.
+
+const reqList = (missing) => missing.map((m) => `${m.id} (${m.status || t('review.planGateNotInMirror')})`).join(', ');
+
+// Plan gates → the people-facing lines: `block` makes the verdict request_changes, `notes` only inform. Pure.
+export function planGateFindings(gates, source) {
+  const block = [];
+  const notes = [];
+  for (const g of gates || []) {
+    if (!g.missing.length) continue;
+    const params = { path: g.path, items: reqList(g.missing), source };
+    if (g.blocked) block.push(t('review.planGateBlock', params));
+    else notes.push(t('review.planGateException', { ...params, marker: g.exception.marker, link: g.exception.link || '' }));
+  }
+  return { block, notes };
+}
+
+// The PLAN MERGE GATE section for the plan-review prompt. Pure.
+export function planGateSection(gates, source) {
+  if (!gates) return '';
+  const lines = gates.map((g) => {
+    const reqs = g.requirements.length ? g.requirements.join(', ') : '(none in the header)';
+    const state = !g.missing.length ? 'PASS' : g.blocked ? 'BLOCKED' : `EXCEPTION (${g.exception.marker})`;
+    const miss = g.missing.length ? ` — not active in the mirror: ${g.missing.map((m) => `${m.id} (${m.status || 'missing'})`).join(', ')}` : '';
+    return `- ${g.path}: header requirements ${reqs} → ${state}${miss}`;
+  });
+  return `\n\n--- PLAN MERGE GATE (deterministic, mirror ${source}; the bot enforces it — do not re-judge or repeat it) ---\n${lines.join('\n') || '(no plan file)'}`;
+}
+
+// AC coverage → people-facing lines (all blocking). Pure.
+export function acFindings(ac) {
+  if (!ac || ac.error || ac.skipped) return { block: [], notes: [] };
+  const block = [];
+  if (ac.missing.length) block.push(t('review.acMissing', { plan: ac.slug, items: ac.missing.map((m) => `${m.ac} (${m.verifier}: ${m.why})`).join('; ') }));
+  if (ac.unknown.length) block.push(t('review.acUnknown', { plan: ac.slug, items: ac.unknown.map((u) => `${u.ref} (${u.paths.join(', ')})`).join('; ') }));
+  return { block, notes: [] };
+}
+
+// The ACCEPTANCE CRITERIA section for the code-review prompt: the plan's rows that concern this repo + the tag check. Pure.
+export function acSection(ac, repo) {
+  if (!ac) return '';
+  const head = `\n\n--- ACCEPTANCE CRITERIA (plan ${ac.slug || '?'}; deterministic tag check, the bot enforces it — do not repeat it) ---\n`;
+  if (ac.error) return `${head}(unavailable: ${ac.error})`;
+  if (ac.skipped) return `${head}(not checked: ${ac.skipped})`;
+  const mine = ac.rows.filter((r) => r.verifiedBy.some((v) => (v.kind === 'test' && v.repo === repo) || v.kind === 'e2e'));
+  const rows = mine.map((r) => `- ${r.ac} [${r.basis}] ${r.gwt} — verified by: ${r.verifiedBy.map((v) => v.raw).join('; ')}`);
+  const result = ac.missing.length || ac.unknown.length
+    ? [...ac.missing.map((m) => `MISSING ${m.ac}: ${m.verifier} — ${m.why}`), ...ac.unknown.map((u) => `UNKNOWN ${u.ref} in ${u.paths.join(', ')}`)]
+    : ['all rows for this repo are tagged'];
+  return `${head}${rows.join('\n') || '(no rows name this repo)'}\n${result.join('\n')}`;
+}
+
+// Apply deterministic findings to the final LLM verdict: any `block` line → request_changes (it wins over
+// comment, as in the contract; a human question stays in needs_human_reason). Lines go first in the summary,
+// the verdict line stays last. Pure.
+export function applyDeterministic(parsed, { block = [], notes = [] } = {}) {
+  if (!block.length && !notes.length) return parsed;
+  const lead = [...block, ...notes].join('\n\n');
+  if (!block.length) return { ...parsed, summary: `${lead}\n\n${parsed.summary || ''}`.trimEnd() };
+  const summary = setVerdictLine(`${lead}\n\n${parsed.summary || ''}`, 'request_changes');
+  return { ...parsed, verdict: 'request_changes', ambiguous: false, summary, deterministic: true };
+}
+
+// --- Doc review in a 'plan'-mode docs repo: plans, ecosystem docs, product requirements ---
+// The dev-plan / dev-bugfix-plan skills write the plan to `plans/<slug>.md` on a `plan/<slug>` branch. A docs repo
+// also carries the architecture canon (`ecosystem/**`) and the product requirements (`requirements/<product>/REQ-n.md`).
+// A PR touching any of them gets an ARCHITECTURE review (fit/reuse/consistency), not a code review.
+const PLAN_FILE_RE = /^plans\/[^/]+\.md$/;              // top-level plan file, NOT plans/<slug>/reviews/* overlays
+const PLAN_BRANCH_RE = /^(plan|bugfix-plan|bugfix)\//;  // plan-feature / bugfix-plan branch prefixes
+const ECO_FILE_RE = /^ecosystem\/.+\.md$/;
+const REQ_FILE_RE = /^requirements\/([^/]+)\/(REQ-[\w-]+)\.md$/i;
+
+const kept = (files, re) => (files || []).filter((f) => re.test(f.filename) && f.status !== 'removed').map((f) => f.filename);
+
+export function isPlanPR(files, headRef) {
+  return kept(files, PLAN_FILE_RE).length > 0 || PLAN_BRANCH_RE.test(headRef || '');
+}
+export function planFilesOf(files) {
+  return kept(files, PLAN_FILE_RE);
+}
+// The doc kinds a PR touches. A removed ecosystem/requirement file still counts (dropping canon is reviewable);
+// its text is simply absent at head and the diff carries it.
+export function docKindsOf(files, headRef) {
+  const touched = (re) => (files || []).filter((f) => re.test(f.filename)).map((f) => f.filename);
+  const ecosystem = touched(ECO_FILE_RE);
+  const requirements = touched(REQ_FILE_RE);
+  const plans = planFilesOf(files);
+  const kinds = [];
+  if (isPlanPR(files, headRef)) kinds.push('plan');
+  if (ecosystem.length) kinds.push('ecosystem');
+  if (requirements.length) kinds.push('requirements');
+  return { kinds, plans, ecosystem, requirements, products: [...new Set(requirements.map((f) => REQ_FILE_RE.exec(f)[1]))] };
+}
+// The version folder's README/CHANGELOG ground an ecosystem edit in that version's own rules (freeze, delta scope).
+export function ecosystemContextDocs(paths) {
+  const out = new Set(['ecosystem/README.md']);
+  for (const p of paths || []) {
+    const m = /^ecosystem\/([^/]+)\//.exec(p);
+    if (m) { out.add(`ecosystem/${m[1]}/README.md`); out.add(`ecosystem/${m[1]}/CHANGELOG.md`); }
+  }
+  return [...out];
+}
+// A compact index of the repo's plans (path + title) — lets an ecosystem/requirement review see which plans
+// already rely on, or contradict, the changed text without loading every plan. Pure over (path, text) pairs.
+export function buildPlansIndex(entries, maxBytes = 16000) {
+  let out = '';
+  for (const { path, text } of entries || []) {
+    const title = (/^#\s+(.+)$/m.exec(String(text || '')) || [])[1] || '';
+    const line = `- ${path}${title ? ` — ${title.trim()}` : ''}\n`;
+    if (out.length + line.length > maxBytes) { out += '- ...[index truncated]...\n'; break; }
+    out += line;
+  }
+  return out;
+}
+
+// The ecosystem docs the plan claims to align to (its "Docs basis" cites `ecosystem/…​.md`) + a core set —
+// so the reviewer grounds on exactly what the plan says it conforms to, not on a fixed guess. Pure.
+export function extractEcosystemRefs(text, core = []) {
+  const refs = new Set(core);
+  const re = /ecosystem\/[\w.\-/]+\.md/g;
+  let m;
+  while ((m = re.exec(String(text || '')))) refs.add(m[0]);
+  return [...refs];
+}
+
+// Load the seam docs a plan TOUCHES even if it forgot to cite them (a junior author's common miss): if the
+// plan mentions auth / billing / A2A, pull those ecosystem contracts so the reviewer can catch a violation
+// the plan glossed over. Pure. (coreDocs stays lean — 00/01 — so a small UI plan isn't over-loaded.)
+export function heuristicPlanDocs(text) {
+  const t = String(text || '').toLowerCase();
+  const add = [];
+  if (/\b(auth|authentik|oidc|jwt|jwks|scope|claim|token|login|session)\b/.test(t)) add.push('ecosystem/v2/02-authentication.md');
+  if (/\b(billing|lago|entitlement|usage|tariff|litellm|metric|invoice|payment|subscription)\b/.test(t)) add.push('ecosystem/v2/03-billing.md');
+  if (/\b(a2a|agent[ -]card|confirm_mode|output mode|orchestrat|message[ -]status|remote[ -]agent|agent registry)\b/.test(t)) add.push('ecosystem/v2/04-a2a-conventions.md');
+  return add;
+}
+
+export function buildPlanReviewUserMessage({ full, prNumber, baseRef, headSha, kinds = ['plan'], planText, ecoText, changedEcoText, reqText, productRequirements, plansIndex, reviewMd, components, requirements, planGate = '', diffText, extraContext, priorThread, prDescription }) {
+  const what = { plan: 'plans (plans/<slug>.md)', ecosystem: 'ecosystem docs (the architecture canon)', requirements: 'product requirements (requirements/<product>/REQ-n.md)' };
+  return `Repository: ${full} (DOCS PR #${prNumber}, base ${baseRef}, head ${String(headSha).slice(0, 12)})\n` +
+    `DOC KINDS CHANGED: ${kinds.join(', ')} — this PR changes ${kinds.map((k) => what[k]).join(' + ')}. Review the documents' design, not code; apply the sections of the instructions for each kind present.` +
+    `${renderRequirementsSection(requirements)}${planGate}${prDescriptionSection(prDescription)}${priorThreadSection(priorThread)}${reReviewSection(extraContext)}\n\n` +
+    (reviewMd ? `--- REPO REVIEW.md (this repo's overlay: fork lens, ownership) ---\n${reviewMd}\n\n` : '') +
+    (kinds.includes('plan') ? `--- THE PLAN ---\n${planText || '(empty)'}\n\n` : '') +
+    (kinds.includes('ecosystem') ? `--- CHANGED ECOSYSTEM DOCS (full text at head) ---\n${changedEcoText || '(removed or unreadable — see the diff)'}\n\n` : '') +
+    (kinds.includes('requirements') ? `--- CHANGED REQUIREMENTS (full text at head) ---\n${reqText || '(removed or unreadable — see the diff)'}\n\n` +
+      `--- OTHER REQUIREMENTS OF THE SAME PRODUCT(S) AT BASE (check for conflicts / duplicates) ---\n${productRequirements || '(none)'}\n\n` : '') +
+    `--- ECOSYSTEM DOCS (the architecture the change must conform to) ---\n${ecoText || '(none available)'}\n\n` +
+    (plansIndex ? `--- PLANS INDEX (existing plans: path — title) ---\n${plansIndex}\n\n` : '') +
+    (components ? `--- components.md (the map of what ALREADY EXISTS — the reuse-before-reinvent basis) ---\n${components}\n\n` : '') +
+    `--- DIFF (line anchors for inline comments) ---\n${diffText}`;
+}
+
+// --- Orchestration (I/O) ---
+// Throws only on TRANSIENT failures (network/LLM) so the queue retries; terminal conditions return an
+// {ignored}/{skipped} object like handlePush's early returns.
+// lastAttempt — the queue will not redeliver this message again (server.mjs): a transient LLM failure then
+// ends in a PR comment instead of a silent DLQ.
+export async function handleReviewGate({ event, payload, llm, verifyLlm, cfg, appId, appKey, lastAttempt = false }) {
+  const gate = reviewGateDecision({ event, payload, cfg });
+  if (!gate.ok) return { ignored: gate.reason };
+  const { repoName, rc, n } = gate;
+  const full = `${cfg.org}/${repoName}`;
+  const headSha = n.headSha;
+  const token = await installationToken(appId, appKey, full);
+
+  // Same-repo runs carry pull_requests[]; a fork run comes back empty → resolve by head SHA.
+  let refs = n.prRefs.filter((r) => r.number);
+  if (!refs.length) refs = (await openPullsForSha(token, full, headSha)).map((p) => ({ number: p.number, baseRef: p.base?.ref }));
+  if (!refs.length) return { skipped: 'no open PR for head sha', full, headSha };
+
+  const results = [];
+  for (const ref of refs) {
+    const args = { token, llm, verifyLlm, cfg, rc, full, repoName, prNumber: ref.number, headSha, appId, appKey, lastAttempt };
+    results.push(await (gate.syncApprove ? syncApproveOnePull(args) : autoReviewOnePull(args)));
+  }
+  return { reviewed: full, headSha, results };
+}
+
+// An automatic trigger (not the review command): a base-merge-only push is approved without the LLM, anything
+// else (or any doubt) gets the full review.
+async function autoReviewOnePull(args) {
+  return (await baseMergeOnePull(args)) ?? reviewOnePull(args);
+}
+
+// The early exits shared by the review and the sync-approve paths (a fresh PR read, not the event payload).
+// Returns a {skipped} result, or null when the PR is reviewable at headSha.
+async function pullSkipReason({ token, full, prNumber, headSha, rc, pr, force = false }) {
+  if (!pr || pr.state !== 'open') return { pr: prNumber, skipped: 'PR not open' };
+  if (pr.draft) return { pr: prNumber, skipped: 'draft PR' };
+  if (isBot(pr.user?.type, pr.user?.login, rc.botLogin)) return { pr: prNumber, skipped: 'bot-authored PR' };
+  if (pr.head?.sha !== headSha) return { pr: prNumber, skipped: 'head moved since the run' };
+  // A human review command (force) deliberately RE-reviews the same head → bypass the at-head dedup.
+  if (!force && alreadyReviewed(await listReviews(token, full, prNumber), headSha, rc.botLogin)) {
+    return { pr: prNumber, skipped: 'already reviewed at head' };
+  }
+  return null;
+}
+
+// The approval body for a fork-sync PR. Pure. The last line is the verdict line every bot review ends with.
+export function syncApproveBody(headRef) {
+  return `${t('review.syncApprove', { headRef })}\n\n${VERDICT_LINE.approve}`;
+}
+
+// Fork-sync PR (head `sync/upstream-*`, rc.sync off, rc.syncApprove on): APPROVE without an LLM call — the
+// upstream code was reviewed upstream; trust is by branch prefix (owner's decision). Same early exits and the
+// same atomic (repo,pr,sha) claim as a review, so a pull_request + workflow_run pair approves only once.
+function syncApproveOnePull(args) {
+  const attrs = { 'github.repo': args.full, 'github.pr': args.prNumber, 'git.sha': args.headSha, 'review.mode': 'sync' };
+  return span('review.pull', attrs, async (s) => {
+    const out = await syncApproveOnePullSpanned(args);
+    s.setAttributes({ 'review.skipped': out.skipped, 'review.verdict': out.verdict });
+    return out;
+  });
+}
+
+async function syncApproveOnePullSpanned({ token, cfg, rc, full, prNumber, headSha, appId, appKey }) {
+  const pr = await getPull(token, full, prNumber);
+  const skip = await pullSkipReason({ token, full, prNumber, headSha, rc, pr });
+  if (skip) return skip;
+
+  const dedupKey = reviewDedupKey(full, prNumber, headSha);
+  const stateToken = await installationToken(appId, appKey, cfg.stateRepo);
+  if (!(await span('review.claim', () => claimReview(stateToken, cfg, dedupKey)))) {
+    return { pr: prNumber, skipped: 'dedup claim held by a concurrent trigger' };
+  }
+  try {
+    await span('review.post', { 'review.verdict': 'approve', 'review.comments': 0 }, async () => {
+      await createReview(token, full, prNumber, { event: 'APPROVE', body: syncApproveBody(pr.head?.ref), commitId: headSha });
+      if (rc.checkName) {
+        await createCheckRun(token, full, {
+          name: rc.checkName, headSha, conclusion: 'success',
+          title: `${brand().tag} review: approve (fork sync)`, summary: t('review.syncApproveSummary'),
+        });
+      }
+    });
+    return { pr: prNumber, mode: 'sync', verdict: 'approve', comments: 0, checked: !!rc.checkName };
+  } finally {
+    await span('review.release', () => releaseReview(stateToken, cfg, dedupKey));
+  }
+}
+
+// --- Base-merge re-approval (plan S1; decision in base-merge.mjs) ---
+// Returns the result of the approval (or of a concurrent-claim skip), or null → the caller runs the full
+// review. Plan mode and the switch off → null right away; any doubt in the check → null too (fail-closed).
+async function baseMergeOnePull(args) {
+  const { rc } = args;
+  if (!rc.baseMergeApprove || rc.mode === 'plan') return null;
+  const attrs = { 'github.repo': args.full, 'github.pr': args.prNumber, 'git.sha': args.headSha };
+  const check = await span('review.base_merge', attrs, async (s) => {
+    // Fail-closed: a GitHub hiccup inside the check is a doubt too → the full review, not a queue retry.
+    const out = await baseMergeCheck(args).catch((e) => ({ ok: false, reason: `check failed: ${e.message}` }));
+    s.setAttributes({ 'review.base_merge': out.ok, 'review.base_merge.reason': out.reason });
+    return out;
+  });
+  if (!check.ok) return null;
+  return span('review.pull', { ...attrs, 'review.mode': 'base-merge' }, async (s) => {
+    const out = await baseMergeApprove({ ...args, check });
+    s.setAttributes({ 'review.skipped': out.skipped, 'review.verdict': out.verdict });
+    return out;
+  });
+}
+
+async function baseMergeCheck({ token, rc, full, prNumber, headSha }) {
+  const pr = await getPull(token, full, prNumber);
+  // The early exits other than the at-head dedup (that one needs the reviews, which the decision reads anyway).
+  if (await pullSkipReason({ token, full, prNumber, headSha, rc, pr, force: true })) return { ok: false, reason: 'pull not reviewable' };
+  const reviews = await listReviews(token, full, prNumber);
+  if (alreadyReviewed(reviews, headSha, rc.botLogin)) return { ok: false, reason: 'already reviewed at head' };
+  const api = { getCommit: (sha) => getCommit(token, full, sha), compare: (b, h) => compare(token, full, b, h) };
+  const isBotUser = (u) => isBot(u?.type, u?.login, rc.botLogin);
+  return baseMergeDecision({ reviews, isBotUser, headSha, baseRef: pr.base?.ref, api });
+}
+
+// Same atomic (repo,pr,sha) claim as the full review, so a pull_request + workflow_run pair approves once.
+async function baseMergeApprove({ token, cfg, rc, full, prNumber, headSha, appId, appKey, check }) {
+  const dedupKey = reviewDedupKey(full, prNumber, headSha);
+  const stateToken = await installationToken(appId, appKey, cfg.stateRepo);
+  if (!(await span('review.claim', () => claimReview(stateToken, cfg, dedupKey)))) {
+    return { pr: prNumber, skipped: 'dedup claim held by a concurrent trigger' };
+  }
+  try {
+    await span('review.post', { 'review.verdict': 'approve', 'review.comments': 0 }, async () => {
+      await createReview(token, full, prNumber, { event: 'APPROVE', body: baseMergeApproveBody(check.base, check.approved), commitId: headSha });
+      if (rc.checkName) {
+        await createCheckRun(token, full, {
+          name: rc.checkName, headSha, conclusion: 'success',
+          title: `${brand().tag} review: approve (base merge)`, summary: t('review.baseMergeSummary'),
+        });
+      }
+    });
+    return { pr: prNumber, mode: 'base-merge', verdict: 'approve', comments: 0, approved: check.approved, base: check.base, checked: !!rc.checkName };
+  } finally {
+    await span('review.release', () => releaseReview(stateToken, cfg, dedupKey));
+  }
+}
+
+// One span per reviewed PR; the result (skip reason / verdict) lands on it, so a trace answers "why no review".
+function reviewOnePull(args) {
+  const attrs = { 'github.repo': args.full, 'github.pr': args.prNumber, 'git.sha': args.headSha, 'review.force': !!args.force };
+  return span('review.pull', attrs, async (s) => {
+    const out = await reviewOnePullSpanned(args).catch((e) => llmUnavailable(e, args));
+    s.setAttributes({
+      'review.skipped': out.skipped, 'review.verdict': out.verdict, 'review.mode': out.mode, 'review.comments': out.comments,
+      'review.llm_verdict': out.llmVerdict, 'review.escalated': out.escalated, 'review.human_call': out.humanCall, 'review.thread': out.thread,
+      'review.outcome': out.outcome, 'llm.error_status': out.llmStatus,
+    });
+    return out;
+  });
+}
+
+// --- LLM unavailable (plan S2) ---
+export const LLM_UNAVAILABLE_MARKER = `<!-- ${brand().marker}:llm-unavailable -->`;
+const headMarker = (sha) => `<!-- ${brand().marker}:head=${sha} -->`;
+
+// The PR comment. The first line is the marker the develop skill looks for; the second ties the comment to
+// the head SHA (one comment per head). Pure.
+export function llmUnavailableBody({ reason, headSha, command = configuredCommand() }) {
+  return `${LLM_UNAVAILABLE_MARKER}\n${headMarker(headSha)}\n` +
+    t('review.llmUnavailable', { reason: reason || t('review.llmNoResponse'), command });
+}
+
+// Has the bot already said "LLM unavailable" (review.llmUnavailable) for this head? Pure over the PR conversation.
+export function llmUnavailableNoted(comments, headSha, botLogin) {
+  return (comments || []).some((c) => isBot(c.user?.type, c.user?.login, botLogin)
+    && String(c.body || '').includes(LLM_UNAVAILABLE_MARKER) && String(c.body || '').includes(headMarker(headSha)));
+}
+
+// Should this failure end the message (comment + ack) instead of a queue retry? Pure.
+export function llmFailureIsFinal(e, lastAttempt) {
+  return e instanceof LlmError && (e.terminal || !!lastAttempt);
+}
+
+// A terminal LLM refusal, or a transient one on the queue's last attempt: one comment per (PR, head), then a
+// result instead of a throw → the message is acknowledged. Anything else is rethrown → the queue retries.
+// The log line keeps the `LLM -> <status>` text the DocsBotLlmErrors alert counts.
+async function llmUnavailable(e, { token, cfg, rc, full, prNumber, headSha, lastAttempt }) {
+  if (!llmFailureIsFinal(e, lastAttempt)) throw e;
+  console.error(`docs-bot: LLM unavailable for ${full}#${prNumber} @ ${headSha} (${e.terminal ? 'terminal' : 'last attempt'}): ${e.message}`);
+  const comments = await listIssueComments(token, full, prNumber);
+  const noted = llmUnavailableNoted(comments, headSha, rc.botLogin);
+  if (!noted) {
+    const body = llmUnavailableBody({ reason: e.reason || e.status, headSha, command: configuredCommand(cfg) });
+    await createIssueComment(token, full, prNumber, body);
+  }
+  return { pr: prNumber, outcome: 'llm_unavailable', llmStatus: e.status ?? undefined, terminal: e.terminal, commented: !noted };
+}
+
+async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNumber, headSha, appId, appKey, force = false, extraContext = '' }) {
+  const pr = await getPull(token, full, prNumber);
+  const skip = await pullSkipReason({ token, full, prNumber, headSha, rc, pr, force });
+  if (skip) return skip;
+
+  const baseRef = pr.base?.ref;
+  const files = await listPullFiles(token, full, prNumber);
+  const doc = docKindsOf(files, pr.head?.ref);
+  // A 'plan'-mode repo (docs) reviews ONLY doc PRs (plans, ecosystem, requirements); its other PRs are left alone.
+  if (rc.mode === 'plan' && !doc.kinds.length) return { pr: prNumber, skipped: 'plan-mode repo, not a docs PR' };
+  const usePlan = rc.mode === 'plan';
+  // No review contract configured → no code review (nothing to review against); plan review needs none.
+  if (!usePlan && !contractConfigured(cfg)) return { pr: prNumber, skipped: 'review.contractSource not configured' };
+
+  // Atomic dedup: the alreadyReviewed read above happens ~100s before this review posts (the LLM call sits
+  // between), so two triggers for one head SHA (pull_request + workflow_run) both pass it and BOTH post — the
+  // double-review bug. Now that the PR is confirmed reviewable, claim (repo,pr,sha) on the state branch: the
+  // single winner proceeds, a concurrent trigger skips. Force (the review command) re-reviews on purpose → no claim.
+  // The finally releases on BOTH success and a transient throw, so the queue redelivery can re-claim and retry
+  // instead of deadlocking on our own claim (a crashed run is backstopped by claimReview's staleMs takeover).
+  const dedupKey = reviewDedupKey(full, prNumber, headSha);
+  const stateToken = force ? null : await installationToken(appId, appKey, cfg.stateRepo);
+  if (stateToken && !(await span('review.claim', () => claimReview(stateToken, cfg, dedupKey)))) {
+    return { pr: prNumber, skipped: 'dedup claim held by a concurrent trigger' };
+  }
+  try {
+    // Ground EVERY review (not only the review command) on the prior bot reviews + human discussion, so a new commit
+    // does not re-raise points already answered in the thread. Best-effort: a failure → no thread, review runs.
+    const priorThread = await span('review.thread', () => gatherPriorThread({ token, full, prNumber, cfg, rc })).catch(() => '');
+
+    const diffText = buildDiffText(files, cfg.maxDiffChars);
+    const prDescription = prDescriptionOf(pr);
+    let system, user, contractSource = null, requirements = null, gates = null, ac = null, norm = null;
+    await span('review.material', { 'review.mode': usePlan ? 'plan' : 'code', 'review.doc_kinds': usePlan ? doc.kinds.join(',') : undefined, 'review.files': files.length }, async (sm) => {
+      if (usePlan) {
+        // Ground on the PLAN + the ecosystem it must conform to + components.md (what already exists) — not code.
+        const material = await gatherPlanMaterial({ token, cfg, full, headSha, doc, appId, appKey });
+        const reviewMd = await fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
+        requirements = doc.kinds.includes('plan') ? await gatherRequirements({ cfg, rc, appId, appKey }) : null;
+        const productRequirements = doc.products.length ? await gatherProductRequirements({ token, full, baseRef, cfg, doc }) : '';
+        // Plan merge gate (G): header REQs against the mirror at the base branch — merge = activation. Throws on a
+        // GitHub failure (transient → retry): the gate never passes on missing data.
+        gates = doc.plans.length && cfg.review?.planGate !== false
+          ? await span('review.plan_gate', () => gatherPlanGate({ token, full, baseRef, headSha, cfg, rc, doc })) : null;
+        system = PLAN_SYSTEM;
+        user = buildPlanReviewUserMessage({
+          full, prNumber, baseRef, headSha, kinds: doc.kinds, ...material, productRequirements, reviewMd, requirements,
+          planGate: gates ? planGateSection(gates.gates, gates.source) : '', diffText, extraContext, priorThread, prDescription,
+        });
+      } else {
+        // Contract first: a broken/unreachable one fails the review before the (costly) clone.
+        const contract = await loadReviewContract({ cfg, appId, appKey });
+        const reviewMd = await fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
+        requirements = await gatherRequirements({ cfg, rc, appId, appKey });
+        // AC coverage: the merged plan this PR implements (`Implements plans/<slug>.md …` in the body), its rows for this repo.
+        ac = await span('review.ac', () => gatherAcPlan({ token, cfg, full, pr, appId, appKey }));
+        // Norm slice: the service's spec-binding.yaml at head → the records the diff touches, at the pinned docs SHA.
+        const binding = await gatherBinding({ token, cfg, full, headSha });
+        const { checkoutFiles, reuseIndex, acScan, normIds } = await gatherCodeMaterial({ token, cfg, full, headSha, files, scanAc: !!ac?.rows, scanNorm: !!binding?.docsSha });
+        norm = binding?.docsSha
+          ? await span('review.norm', () => gatherNorm({ cfg, binding, touched: normIds || touchedCandidates({ files }), appId, appKey }))
+          : binding;
+        if (ac?.rows) {
+          ac = acScan ? { ...ac, ...acCoverage({ slug: ac.slug, rows: ac.rows, repo: full.split('/').pop(), scan: acScan }) }
+            : { ...ac, skipped: 'no checkout (clone disabled or the repo is over clone.maxRepoKB)' };
+        }
+        system = contract.system;
+        contractSource = contract.source;
+        user = buildReviewUserMessage({
+          full, prNumber, baseRef, headSha, reviewMd, requirements, norm: renderNormSection(norm), acCheck: acSection(ac, full.split('/').pop()),
+          diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription,
+        });
+      }
+      sm.setAttributes({
+        'review.prompt_chars': system.length + user.length, 'review.contract': contractSource || undefined,
+        'review.requirements': requirementsAttr(requirements),
+        'review.plan_gate': gates ? (gates.gates.some((g) => g.blocked) ? 'blocked' : gates.gates.some((g) => g.missing.length) ? 'exception' : 'pass') : undefined,
+        'review.ac': ac ? (ac.error ? 'error' : ac.skipped ? 'skipped' : ac.missing.length || ac.unknown.length ? 'missing' : 'ok') : undefined,
+        'review.norm': norm ? (norm.error ? 'error' : String(norm.items.length)) : undefined,
+      });
+    });
+
+    const raw = await span('review.llm', () => llm(system, user));
+    const parsed0 = parseReviewJson(raw);
+    // A non-JSON / verdict-less LLM reply is TRANSIENT (a reasoning model occasionally leaks malformed output or
+    // an empty json_object) — throw (not a terminal `skipped`) so the queue message is NACKed and redelivered:
+    // the re-run's LLM call usually returns valid JSON. The claim is released in finally so the retry re-claims;
+    // alreadyReviewed dedups on head SHA so a retry never double-posts; maxReceiveCount→DLQ backstops a broken model.
+    if (!parsed0) {
+      const preview = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || '<empty>';
+      throw new Error(`LLM returned non-JSON for ${full}#${prNumber} @ ${headSha} — retrying (preview: ${preview})`);
+    }
+    // Finding ⇒ request_changes (deterministic): a `comment` carrying a blocker/major finding goes to the author
+    // as request_changes — BEFORE verify, so those findings face the skeptic like any other blocker.
+    const findingOpts = { minConfidence: rc.minConfidence, isPlan: usePlan };
+    const escalated = escalateFindings(parsed0, findingOpts);
+    // Adversarial verify: refute weak blocking findings before posting (cuts false positives). +1 call only
+    // when the verdict blocks with inline comments; fail-open keeps the original review on a verify hiccup.
+    // Runs on the CHEAP verifyLlm (flash), not the pricey reviewer model — same material, lower cost.
+    const verified = await span('review.verify', () => verifyBlockingFindings({ llm: verifyLlm, cfg, parsed: escalated, material: user }));
+    // Human-call check: a remaining `comment` must be a GENUINE question for a human, else approve /
+    // request_changes. +1 verifyLlm call only on a comment verdict; fail-open keeps the comment.
+    const judged = await span('review.verify_human', async (sv) => {
+      const out = await verifyHumanCall({ llm: verifyLlm, cfg, parsed: verified, material: user, ...findingOpts });
+      sv.setAttributes({ 'review.human_call': out.humanCall });
+      return out;
+    });
+    // The deterministic checks have the last word: the skeptics above cannot refute them.
+    const parsed = applyDeterministic(judged, usePlan ? planGateFindings(gates?.gates, gates?.source) : acFindings(ac));
+
+    const { verdict, event, comments, conclusion, ambiguous } = mapVerdictToGithub(parsed, rc);
+    const { body, mention } = await composeBody({ token, full, baseRef, rc, files, verdict, parsed });
+
+    await span('review.post', { 'review.verdict': verdict, 'review.comments': comments.length }, async () => {
+      await createReview(token, full, prNumber, { event, body, comments, commitId: headSha });
+      if (mention.length) await requestReviewers(token, full, prNumber, mention);
+      if (rc.checkName) {
+        await createCheckRun(token, full, {
+          name: rc.checkName, headSha, conclusion,
+          title: `${brand().tag} ${usePlan ? 'plan-' : ''}review: ${verdict}`, summary: (parsed.summary || '').slice(0, 800),
+        });
+      }
+    });
+    return {
+      pr: prNumber, mode: usePlan ? 'plan' : 'code', docKinds: usePlan ? doc.kinds : undefined, verdict, llmVerdict: parsed0.verdict, comments: comments.length, ambiguous,
+      escalated: !!escalated.escalated, verified: escalated.comments?.length !== verified.comments?.length, humanCall: parsed.humanCall,
+      thread: !!priorThread, reReview: force, checked: !!rc.checkName, contract: contractSource,
+      planGate: gates ? gates.gates.map((g) => ({ path: g.path, blocked: g.blocked, missing: g.missing.map((m) => m.id) })) : undefined,
+      ac: ac ? { slug: ac.slug, missing: ac.missing?.map((m) => m.ac), unknown: ac.unknown?.map((u) => u.ref), skipped: ac.skipped, error: ac.error } : undefined,
+      norm: norm ? { records: norm.items?.map((r) => `${r.domain}/${r.id}`), omitted: norm.omitted, error: norm.error } : undefined,
+    };
+  } finally {
+    // Release on success AND on a transient throw so a redelivery re-claims; a crash (no release) heals via staleMs.
+    if (stateToken) await span('review.release', () => releaseReview(stateToken, cfg, dedupKey));
+  }
+}
+
+// Prior bot reviews, inline review comments (the bot's findings + the replies under them) and the PR
+// conversation — fetched on EVERY review. Best-effort (an API hiccup → that part is empty, review still runs).
+async function gatherPriorThread({ token, full, prNumber, cfg, rc }) {
+  const [reviews, comments, inline] = await Promise.all([
+    listReviews(token, full, prNumber).catch(() => []),
+    listIssueComments(token, full, prNumber).catch(() => []),
+    listReviewComments(token, full, prNumber).catch(() => []),
+  ]);
+  return formatPriorThread({
+    reviews, comments, inline, botLogin: rc.botLogin,
+    cap: cfg.review?.priorThreadBytes ?? 24000, command: configuredCommand(cfg),
+  });
+}
+
+// Lay the thread out chronologically (oldest first) and keep the most RECENT `cap` chars. Each entry names its
+// author (bot vs @human), a review's state + commit (so the model can tell what the delta is), an inline
+// comment's file:line and whether it is a reply. Review command comments are skipped (their text
+// arrives as RE-REVIEW REQUEST). Pure.
+export function formatPriorThread({ reviews = [], comments = [], inline = [], botLogin = null, cap = 24000, command = configuredCommand() }) {
+  const who = (u, botTag) => (isBot(u?.type, u?.login, botLogin) ? botTag : `@${u?.login}`);
+  const entries = [];
+  for (const r of reviews || []) {
+    if (!r?.body) continue;
+    const sha = r.commit_id ? ` · commit ${String(r.commit_id).slice(0, 7)}` : '';
+    entries.push({ at: r.submitted_at, text: `[${who(r.user, 'bot-review')} · ${r.state}${sha}] ${r.body}` });
+  }
+  for (const c of inline || []) {
+    if (!c?.body) continue;
+    const where = `${c.path || '?'}:${c.line ?? c.original_line ?? '?'}`;
+    entries.push({ at: c.created_at, text: `[${who(c.user, 'bot-finding')} · ${where}${c.in_reply_to_id ? ' · reply' : ''}] ${c.body}` });
+  }
+  for (const c of comments || []) {
+    if (!c?.body || String(c.body).trim().startsWith(command)) continue;
+    entries.push({ at: c.created_at, text: `[${who(c.user, 'bot')}] ${c.body}` });
+  }
+  const ts = (e) => Date.parse(e.at || '') || 0;
+  const text = entries.map((e, i) => ({ ...e, i })).sort((a, b) => ts(a) - ts(b) || a.i - b.i).map((e) => e.text).join('\n\n');
+  return text.length > cap ? text.slice(text.length - cap) : text; // keep the most recent
+}
+
+// --- Command re-review (a `<review.command> <context>` comment on a PR) ---
+// Pure gate: is this issue_comment a valid, authorized review command? Returns the PR number, comment id
+// (for dedup) and the extra context (text after the command). Loop-guarded against the bot's own comments.
+const ASSOC_RANK = { NONE: 0, FIRST_TIMER: 0, FIRST_TIME_CONTRIBUTOR: 0, CONTRIBUTOR: 1, COLLABORATOR: 2, MEMBER: 3, OWNER: 4 };
+export function commandGateDecision({ payload, cfg }) {
+  if (payload.action !== 'created') return { ok: false, reason: `issue_comment action ${payload.action}` };
+  if (!payload.issue?.pull_request) return { ok: false, reason: 'comment not on a PR' };
+  // No sync-branch skip here: an explicit review command on a sync PR is a human asking for it.
+  const repoName = payload.repository?.name;
+  const owner = payload.repository?.owner?.login;
+  if (!repoName || !sameOrg(owner, cfg.org)) return { ok: false, reason: `repo ${owner}/${repoName} outside org ${cfg.org}` };
+  const rc = resolveReviewCfg(cfg, repoName);
+  if (!rc.enabled) return { ok: false, reason: `review disabled for ${repoName}` };
+  const comment = payload.comment || {};
+  if (isBot(comment.user?.type, comment.user?.login, rc.botLogin)) return { ok: false, reason: 'bot comment (loop-guard)' };
+  const cmd = configuredCommand(cfg);
+  const body = String(comment.body || '').trim();
+  if (!body.startsWith(cmd)) return { ok: false, reason: 'not a review command' };
+  // Minimum author_association required to invoke the command. The shipped default is `NONE` (config.json) →
+  // ANY commenter can run the review command (these are private org repos, so "any user" = anyone with repo access);
+  // the bot loop-guard above still blocks the bot's own comments. Tighten per-repo with `commandMinAssociation`
+  // (e.g. `COLLABORATOR`) if drive-by budget-burning ever becomes a concern.
+  const minAssoc = cfg.review?.commandMinAssociation || 'NONE';
+  if ((ASSOC_RANK[comment.author_association] ?? 0) < (ASSOC_RANK[minAssoc] ?? 0)) {
+    return { ok: false, reason: `commenter ${comment.author_association || 'NONE'} below ${minAssoc}` };
+  }
+  return { ok: true, repoName, rc, prNumber: payload.issue.number, commentId: comment.id, extraContext: body.slice(cmd.length).trim() };
+}
+
+// Handle a `<review.command> <context>` comment: re-review the PR at its current head, forcing past the dedup and
+// injecting the human's extra context + the prior thread. Same terminal-return / transient-throw contract.
+export async function handleReviewCommand({ payload, llm, verifyLlm, cfg, appId, appKey, lastAttempt = false }) {
+  const c = commandGateDecision({ payload, cfg });
+  if (!c.ok) return { ignored: c.reason };
+  const { repoName, rc, prNumber, extraContext } = c;
+  const full = `${cfg.org}/${repoName}`;
+  const token = await installationToken(appId, appKey, full);
+  const pr = await getPull(token, full, prNumber);
+  if (!pr || pr.state !== 'open') return { skipped: 'PR not open', full, pr: prNumber };
+  const result = await reviewOnePull({ token, llm, verifyLlm, cfg, rc, full, prNumber, headSha: pr.head?.sha, appId, appKey, force: true, extraContext, lastAttempt });
+  return { commanded: full, pr: prNumber, result };
+}
+
+// Code-review material from ONE clone at head: whole changed-file bodies + the reuse index (identifiers the
+// PR introduces that already exist elsewhere). Budgets prefer review.* over the card path's clone.* so raising
+// review context does not bloat card generation. Reuses the card path's repo-size pre-flight guard.
+async function gatherCodeMaterial({ token, cfg, full, headSha, files, scanAc = false, scanNorm = false }) {
+  const maxRepoKB = cfg.clone?.maxRepoKB ?? Infinity;
+  const enabled = cfg.clone?.enabled !== false && (!Number.isFinite(maxRepoKB) || (await repoSizeKB(token, full)) <= maxRepoKB);
+  if (!enabled) return { checkoutFiles: '', reuseIndex: '', acScan: null, normIds: null };
+  const maxFileBytes = cfg.review?.maxFileBytes ?? cfg.clone?.maxFileBytes ?? 20000;
+  const maxTotalBytes = cfg.review?.maxTotalBytes ?? cfg.clone?.maxTotalBytes ?? 300000;
+  return withRepoClone({ token, full, ref: headSha }, (dir) => ({
+    checkoutFiles: readChangedFiles(dir, files, { maxFileBytes, maxTotalBytes }),
+    reuseIndex: cfg.review?.reuseGrep === false ? '' : gatherReuseIndex(dir, files, { maxTotalBytes: cfg.review?.reuseIndexBytes ?? 40000 }),
+    acScan: scanAc ? scanAcTags(dir) : null, // the whole head checkout, not only the diff
+    normIds: scanNorm ? touchedCandidates({ files, readText: (p) => readCheckoutText(dir, p) }) : null,
+  }));
+}
+
+function readCheckoutText(dir, path) {
+  try {
+    return readFileSync(join(dir, path), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+// The service binding at the PR head (norm.mjs). Off (review.norm.enabled false) or none → null; a broken one or a
+// GitHub failure → {error}: the review runs without the norm slice, and says so.
+async function gatherBinding({ token, cfg, full, headSha }) {
+  const q = cfg.review?.norm || {};
+  if (q.enabled === false) return null;
+  try {
+    return await loadBinding({ token, full, headSha, bindingFile: q.bindingFile || BINDING_FILE });
+  } catch (e) {
+    console.warn(`docs-bot: norm binding unreadable for ${full} — reviewing without the norm slice: ${e.message}`);
+    return { error: e.message };
+  }
+}
+
+// The touched records at the pinned docs SHA. Best-effort like the requirements: a failure → {error}.
+async function gatherNorm({ cfg, binding, touched, appId, appKey }) {
+  try {
+    const docsToken = await installationToken(appId, appKey, binding.docsRepo);
+    return await loadNormSlice({ docsToken, binding, touched, maxBytes: cfg.review?.norm?.maxBytes ?? 16000 });
+  } catch (e) {
+    console.warn(`docs-bot: norm records unavailable from ${binding.docsRepo}@${binding.docsSha} — reviewing without them: ${e.message}`);
+    return { error: e.message };
+  }
+}
+
+// The plan a code PR implements → its acceptance-criteria rows. The plan is read from the plan repo's default
+// branch (the merged plan). Best-effort like the requirements: a failure → {error}, the review runs without the
+// check; no plan link in the body → null (not every PR has a plan).
+async function gatherAcPlan({ token, cfg, full, pr, appId, appKey }) {
+  const q = cfg.review?.acCoverage || {};
+  if (q.enabled === false) return null;
+  const ref = planRefOf(pr?.body, { fallbackRepo: q.plansRepo || cfg.review?.requirements?.repo || null });
+  if (!ref) return null;
+  if (!sameOrg(ref.repo.split('/')[0], cfg.org)) return { slug: ref.slug, skipped: `plan repo ${ref.repo} is outside the organization` };
+  try {
+    const tok = ref.repo === full ? token : await installationToken(appId, appKey, ref.repo);
+    const branch = await defaultBranch(tok, ref.repo);
+    const text = await fileContent(tok, ref.repo, `plans/${ref.slug}.md`, branch);
+    if (!text) return { slug: ref.slug, skipped: `plans/${ref.slug}.md is not on ${ref.repo}@${branch} (plan not merged?)` };
+    const table = parseAcTable(text);
+    if (!table.found) return { slug: ref.slug, skipped: 'the plan has no acceptance-criteria table in section 10' };
+    return { slug: ref.slug, repo: ref.repo, rows: table.rows };
+  } catch (e) {
+    console.warn(`docs-bot: plan ${ref.slug} unavailable for ${full} — reviewing without the AC check: ${e.message}`);
+    return { slug: ref.slug, error: e.message };
+  }
+}
+
+// Plan merge gate (G) for every plan file of a plan PR: the header REQs against the mirror of THIS docs repo at
+// the PR's base (= the default branch: merge is activation). Reuses loadRequirements; every product directory
+// when the repo has no <prefix>PRODUCT. THROWS on a GitHub failure — the queue retries.
+async function gatherPlanGate({ token, full, baseRef, headSha, cfg, rc, doc }) {
+  const q = cfg.review?.requirements || {};
+  const base = String(q.path || 'requirements').replace(/\/+$/, '');
+  const mirror = await loadRequirements({
+    cfg: { review: { requirements: { ...q, enabled: true, repo: full, ref: baseRef, path: base, allProducts: true } } },
+    rc: { product: rc.product }, deps: { tokenFor: async () => token },
+  });
+  const gates = [];
+  for (const path of doc.plans) {
+    const text = await fileContent(token, full, path, headSha);
+    if (text) gates.push(planGate({ path, text, reqs: mirror.all }));
+  }
+  return { gates, source: mirror.source };
+}
+
+// Doc-review grounding from a clone at head: the changed plans / ecosystem docs / requirements, the ecosystem docs
+// they cite (+ a core set; for an ecosystem edit — the version folder's README/CHANGELOG), and, for an ecosystem or
+// requirement change, an index of the repo's plans. components.md (the "what already exists" map) lives in
+// planReview.componentsRepo → fetched best-effort, so a missing components.md degrades to "no components map".
+async function gatherPlanMaterial({ token, cfg, full, headSha, doc, appId, appKey }) {
+  const p = cfg.planReview || {};
+  const coreDocs = p.coreDocs || ['ecosystem/README.md'];
+  const budget = { maxFileBytes: p.maxFileBytes ?? 32000, maxTotalBytes: p.maxTotalBytes ?? 400000 };
+
+  let out = { planText: '', ecoText: '', changedEcoText: '', reqText: '', plansIndex: '' };
+  const maxRepoKB = cfg.clone?.maxRepoKB ?? Infinity;
+  const cloneOk = cfg.clone?.enabled !== false && (!Number.isFinite(maxRepoKB) || (await repoSizeKB(token, full)) <= maxRepoKB);
+  if (cloneOk) {
+    out = await withRepoClone({ token, full, ref: headSha }, (dir) => {
+      const planText = readNamedFiles(dir, doc.plans, budget);
+      const changedEcoText = readNamedFiles(dir, doc.ecosystem, budget);
+      const reqText = readNamedFiles(dir, doc.requirements, budget);
+      const all = `${planText}\n${changedEcoText}\n${reqText}`;
+      const extra = doc.ecosystem.length ? ecosystemContextDocs(doc.ecosystem) : [];
+      const ecoPaths = extractEcosystemRefs(all, [...coreDocs, ...extra, ...heuristicPlanDocs(all)]).filter((x) => !doc.ecosystem.includes(x));
+      let plansIndex = '';
+      if (doc.ecosystem.length || doc.requirements.length) {
+        const plansDir = join(dir, 'plans');
+        const names = existsSync(plansDir) ? readdirSync(plansDir).filter((n) => n.endsWith('.md') && n !== 'README.md').sort() : [];
+        plansIndex = buildPlansIndex(names.map((n) => ({ path: `plans/${n}`, text: readFileSync(join(plansDir, n), 'utf8').slice(0, 4000) })), p.maxPlansIndexBytes ?? 16000);
+      }
+      return { planText, ecoText: readNamedFiles(dir, ecoPaths, budget), changedEcoText, reqText, plansIndex };
+    });
+  }
+
+  let components = null;
+  const compRepo = p.componentsRepo;
+  const compPath = p.componentsPath || 'components.md';
+  const compCap = p.maxComponentsBytes ?? 60000;
+  if (compRepo) {
+    try {
+      const t = await installationToken(appId, appKey, compRepo);
+      const ref = await defaultBranch(t, compRepo);
+      const c = await fileContent(t, compRepo, compPath, ref);
+      components = c && c.length > compCap ? `${c.slice(0, compCap)}\n...[truncated]...` : c;
+    } catch { components = null; }
+  }
+  return { ...out, components };
+}
+
+// For a requirement PR: the OTHER active requirements of the touched product(s) and `all/`, read from THIS repo at
+// base (the PR's own requirements/ is the source of truth for itself) — so the review catches a conflict or a
+// duplicate. Independent of review.requirements.enabled, which only feeds requirements into plan/code reviews.
+// Best-effort: a failure → empty, the review still runs on the changed files + ecosystem.
+async function gatherProductRequirements({ token, full, baseRef, cfg, doc }) {
+  try {
+    const q = cfg.review?.requirements || {};
+    const base = String(q.path || 'requirements').replace(/\/+$/, '');
+    const parts = [];
+    for (const product of doc.products) {
+      const res = await loadRequirements({
+        cfg: { review: { requirements: { ...q, enabled: true, repo: full, ref: baseRef, path: base } } },
+        rc: { product }, deps: { tokenFor: async () => token },
+      });
+      const items = (res?.items || []).filter((r) => !doc.requirements.some((f) => f.toUpperCase().endsWith(`/${r.id}.MD`.toUpperCase())));
+      for (const r of items) parts.push(`### ${r.id} — ${r.title}${r.domain ? ` (${r.domain})` : ''} [${product}]\n${r.body}`);
+    }
+    const text = parts.join('\n\n');
+    const cap = q.maxBytes ?? 24000;
+    return text.length > cap ? `${text.slice(0, cap)}\n...[truncated]...` : text;
+  } catch (e) {
+    console.warn(`docs-bot: requirements of ${doc.products.join(',')} unavailable for ${full} — reviewing without them: ${e.message}`);
+    return '';
+  }
+}
+
+// For a `comment` verdict, build the summary + @mentions of the touched paths' owners (base CODEOWNERS +
+// config admins). Returns {body, mention}; the caller requests those reviewers.
+async function composeBody({ token, full, baseRef, rc, files, verdict, parsed }) {
+  const body = parsed.summary || '';
+  if (verdict !== 'comment') return { body, mention: [] };
+  const ownersText = await fileContent(token, full, rc.ownersFile, baseRef);
+  const mention = [...new Set([...ownersForPaths(ownersText, files.map((f) => f.filename)), ...rc.admins])];
+  if (!mention.length) return { body, mention };
+  const why = parsed.needs_human_reason ? `: ${parsed.needs_human_reason}` : '';
+  const mentions = mention.map((m) => `@${m}`).join(' ');
+  return { body: `${body}\n\n${t('review.humanLookNeeded', { mentions, why })}`, mention };
+}

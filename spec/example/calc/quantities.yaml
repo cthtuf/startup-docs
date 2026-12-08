@@ -1,0 +1,34 @@
+# Quantities of the example calculation. Fields: spec/profiles/calc.md.
+
+- id: vat_rate
+  name: VAT rate
+  unit: "%"
+  stage: input
+  definition: >-
+    The VAT rate in force on the last day of the invoice's billing period.
+  examples:
+    - "period 1–31 Dec, rate changes on 1 Jan → the December rate"
+  counterexamples:
+    - "period 1–31 Dec, invoice issued in January → not the January rate"
+  basis:
+    - req: REQ-1
+    - plan: example-add-agent-capability#3
+  status: active
+
+- id: amount_without_vat
+  name: Amount without VAT
+  unit: currency
+  definition: >-
+    The invoice amount without VAT: the stored amount divided by (1 + VAT rate). Shown rounded to
+    two decimals; sums are taken before rounding.
+  examples:
+    - "120.00 stored, rate 20% → 100.00"
+  counterexamples:
+    - "120.00 stored, rate 20% → not 96.00 (VAT subtracted as a share of the gross amount)"
+  basis:
+    - req: REQ-1
+    - decision: https://tracker.example.com/decisions/1
+      note: sums before rounding
+  principles: [P1]
+  shown_on: [invoice_screen]
+  status: proposed

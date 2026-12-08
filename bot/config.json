@@ -1,0 +1,102 @@
+{
+  "org": null,
+  "brand": {
+    "name": "doc-bot",
+    "tag": "docs-bot",
+    "marker": "docs-bot",
+    "userAgent": "docs-bot",
+    "ecosystem": "Platform",
+    "docsRepo": null,
+    "skillsPlugin": null,
+    "sharedPackages": "npm / PyPI",
+    "forkRepos": "`<product>-*`"
+  },
+  "prBranch": "doc-bot/card",
+  "readmeFile": "README.md",
+  "claudeFile": "CLAUDE.md",
+  "cardMarkers": {
+    "start": "<!-- docs-bot:card:start (managed by doc-bot — do not edit inside) -->",
+    "end": "<!-- docs-bot:card:end -->"
+  },
+  "claudeMarkers": {
+    "start": "<!-- docs-bot:context:start (managed by doc-bot — do not edit inside) -->",
+    "end": "<!-- docs-bot:context:end -->"
+  },
+  "maxDiffChars": 60000,
+  "skip": { "maxChangedFiles": 60, "maxDiffLines": 3000 },
+  "card": { "enabled": true, "autoMerge": true, "mergeMethod": "merge" },
+  "specMap": { "autoMerge": true },
+  "vars": { "prefix": "DOCS_BOT_", "fallbackPrefixes": [] },
+  "ingest": { "concurrency": 6, "maxQueued": 200, "retryDelaysMs": [60000, 300000], "maxReceiveCount": 5 },
+  "clone": { "enabled": true, "maxRepoKB": 500000, "maxFileBytes": 12000, "maxTotalBytes": 120000 },
+  "review": {
+    "enabled": true,
+    "ciWorkflow": "CI",
+    "reviewFile": "REVIEW.md",
+    "checkName": null,
+    "minConfidence": 80,
+    "maxComments": 30,
+    "ownersFile": ".github/CODEOWNERS",
+    "botLogin": null,
+    "admins": [],
+    "reasoningParams": { "reasoning_effort": "high" },
+    "temperature": null,
+    "maxFileBytes": 20000,
+    "maxTotalBytes": 120000,
+    "sync": false,
+    "syncBranchPrefix": "sync/upstream",
+    "syncApprove": true,
+    "baseMergeApprove": true,
+    "reuseGrep": true,
+    "reuseIndexBytes": 20000,
+    "verify": true,
+    "verifyHuman": true,
+    "command": "/docs-review",
+    "commandMinAssociation": "NONE",
+    "priorThreadBytes": 24000,
+    "requestTimeoutMs": 570000,
+    "contractSource": null,
+    "requirements": { "enabled": false, "repo": null, "path": "requirements", "maxBytes": 24000 },
+    "planGate": true,
+    "acCoverage": { "enabled": true, "plansRepo": null },
+    "norm": { "enabled": true, "bindingFile": "spec-binding.yaml", "maxBytes": 16000 }
+  },
+  "planReview": {
+    "coreDocs": ["ecosystem/README.md"],
+    "maxFileBytes": 32000,
+    "maxTotalBytes": 400000,
+    "componentsRepo": null,
+    "componentsPath": "components.md",
+    "maxComponentsBytes": 24000
+  },
+  "digest": {
+    "archiveDir": "bot/digest",
+    "planRepo": null,
+    "overlapMin": 10,
+    "minRolloutRepos": 3,
+    "maxInputChars": 150000,
+    "maxPlanTitles": 60,
+    "llmTimeoutMs": 300000,
+    "llmParams": { "thinking": { "type": "disabled" }, "extra_body": { "thinking": { "type": "disabled" } } },
+    "ecosystemContext": ["ecosystem/README.md"],
+    "ecosystemContextBytes": 10000,
+    "products": {
+      "prefixes": [],
+      "overrides": {},
+      "fallback": "Platform",
+      "names": {}
+    },
+    "telegram": {
+      "messageLimit": 4000,
+      "maxRefsPerItem": 0,
+      "maxRefsBySlice": { "qa": 10 },
+      "maxItems": {
+        "day": { "ecosystem": 5, "tasks": 6, "marketing": 5 },
+        "week": { "ecosystem": 7, "tasks": 8, "marketing": 7 }
+      }
+    }
+  },
+  "stateRepo": null,
+  "stateBranch": "doc-bot/state",
+  "statePath": "bot/.doc-sync-state.json"
+}

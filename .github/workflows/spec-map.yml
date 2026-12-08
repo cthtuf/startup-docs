@@ -1,0 +1,109 @@
+name: spec-map
+
+# Reusable workflow: publish a service's MAP and verification matrix into the docs repository
+# (spec/README.md § MAP publishing). A service with a spec-binding.yaml calls it on pushes to its default branch:
+#
+#   on: { push: { branches: [main] } }
+#   jobs:
+#     spec-map:
+#       uses: <org>/<docs-repo>/.github/workflows/spec-map.yml@main
+#       secrets: inherit            # DOCS_BOT_APP_ID / DOCS_BOT_PRIVATE_KEY, the organization secrets of doc-sync
+#
+# The tools come from the docs revision the service pins (docs.sha): spec-check and the bot's publisher are versioned
+# with the norm they read. The publisher reuses the card path of the doc-bot (core.mjs: branch → PR → merge when the
+# App is in the ruleset's bypass list, else the PR waits for a human). For a private docs repository, allow access to
+# its workflows from the organization's repositories (Settings → Actions → Access).
+on:
+  workflow_call:
+    inputs:
+      service-path:
+        description: "Directory of the service in its repository (holds spec-binding.yaml)"
+        type: string
+        default: "."
+      check:
+        description: "Fail the job when `spec-check check` finds anything (CI usually runs the check on PRs already)"
+        type: boolean
+        default: false
+      runner:
+        description: "JSON array of runner labels"
+        type: string
+        default: '["ubuntu-latest"]'
+    secrets:
+      DOCS_BOT_APP_ID:
+        required: true
+      DOCS_BOT_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spec-map-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: service
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Read the binding (docs repo, pinned SHA, service name)
+        id: binding
+        env:
+          BINDING: service/${{ inputs.service-path }}/spec-binding.yaml
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          pip install --quiet 'PyYAML>=6'
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, re, yaml
+          b = yaml.safe_load(open(os.environ["BINDING"], encoding="utf-8"))
+          repo, sha = b["docs"]["repo"], str(b["docs"]["sha"])
+          assert re.fullmatch(r"[\w.-]+/[\w.-]+", repo) and re.fullmatch(r"[0-9a-f]{40}", sha), "docs.repo / docs.sha"
+          service = str(b.get("service") or os.environ["REPO_NAME"])
+          assert re.fullmatch(r"[A-Za-z0-9_.-]+", service), "service"
+          print(f"repo={repo}\nowner={repo.split('/')[0]}\nname={repo.split('/')[1]}\nsha={sha}\nservice={service}")
+          PY
+
+      - name: Mint the docs-bot token for the docs repository
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.DOCS_BOT_APP_ID }}
+          private-key: ${{ secrets.DOCS_BOT_PRIVATE_KEY }}
+          owner: ${{ steps.binding.outputs.owner }}
+          repositories: ${{ steps.binding.outputs.name }}
+
+      - name: Check out the docs at the pinned SHA
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ steps.binding.outputs.repo }}
+          ref: ${{ steps.binding.outputs.sha }}
+          token: ${{ steps.app.outputs.token }}
+          path: docs
+
+      - name: spec-check install (from the pinned docs)
+        run: pip install --quiet ./docs/tools/spec-check
+
+      - name: spec-check check
+        continue-on-error: ${{ !inputs.check }}
+        run: spec-check check --service "service/${{ inputs.service-path }}" --docs docs --name "${{ steps.binding.outputs.service }}"
+
+      - name: Build the MAP and the matrix
+        run: spec-check map --service "service/${{ inputs.service-path }}" --docs docs --name "${{ steps.binding.outputs.service }}" --out out
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Publish into the docs default branch
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: >-
+          node docs/bot/publish-map.mjs --dir out --repo "${{ steps.binding.outputs.repo }}"
+          --service "${{ steps.binding.outputs.service }}" --source "${{ github.repository }}@${{ github.sha }}"

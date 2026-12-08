@@ -1,0 +1,12 @@
+# The stated default of the example access rules. Fields: spec/profiles/access.md.
+
+- id: default
+  statement: >-
+    A request that no active rule allows is denied: an unknown subject, an action or a resource no rule
+    names, and a rule's case outside its conditions.
+  effect: deny
+  examples:
+    - "a member edits an invoice → denied (no rule allows it)"
+  basis:
+    - req: REQ-2
+  status: active

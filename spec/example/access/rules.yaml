@@ -1,0 +1,53 @@
+# Access rules of the example product. Fields: spec/profiles/access.md.
+
+- id: member_reads_own_invoices
+  statement: >-
+    A member of an organization reads the invoices of that organization.
+  subject: member
+  action: read
+  resource: invoice
+  effect: allow
+  conditions:
+    same_organization: true
+  examples:
+    - "member of A opens an invoice of A → shown"
+  counterexamples:
+    - "member of A opens an invoice of B by its link → not shown (denied, not «not found» with the data)"
+  basis:
+    - req: REQ-2
+  status: active
+
+- id: accountant_edits_draft_invoices
+  statement: >-
+    An accountant of an organization changes an invoice of that organization while it is a draft.
+  subject: accountant
+  action: edit
+  resource: invoice
+  effect: allow
+  conditions:
+    same_organization: true
+    invoice_state: draft
+  examples:
+    - "accountant of A changes the amount of a draft invoice of A → saved"
+  counterexamples:
+    - "accountant of B changes a draft invoice of A → not saved"
+  basis:
+    - req: REQ-2
+  status: active
+
+- id: issued_invoices_are_not_edited
+  statement: >-
+    Nobody in the accountant role changes an issued invoice, of any organization.
+  subject: accountant
+  action: edit
+  resource: invoice
+  effect: deny
+  conditions:
+    invoice_state: [issued, paid]
+  examples:
+    - "accountant of A changes an issued invoice of A → refused"
+  counterexamples:
+    - "accountant of A changes a draft invoice of A → not refused"
+  basis:
+    - req: REQ-2
+  status: active

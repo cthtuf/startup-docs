@@ -1,0 +1,6 @@
+# Layers of the example calculation, from input to output.
+
+- id: input
+  name: Input
+- id: money
+  name: Money

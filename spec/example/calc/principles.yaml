@@ -1,0 +1,10 @@
+# Principles of the example calculation. Fields: spec/profiles/calc.md.
+
+- id: P1
+  name: Amounts without VAT
+  statement: >-
+    Every money amount a person sees excludes VAT. A stored amount that includes VAT is reduced by the
+    rate in force at the end of its billing period.
+  basis:
+    - req: REQ-1
+  status: active

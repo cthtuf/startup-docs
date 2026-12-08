@@ -1,0 +1,44 @@
+{
+  "org": "<org>",
+  "brand": {
+    "name": "<company> doc-bot",
+    "tag": "company",
+    "marker": "company-bot",
+    "userAgent": "company-docs-bot",
+    "ecosystem": "<company> platform",
+    "docsRepo": "<org>/<company>-docs",
+    "skillsPlugin": "/company",
+    "sharedPackages": "`@company/*`, `company-*`",
+    "forkRepos": "`alpha-*`, `beta-*`"
+  },
+  "cardMarkers": {
+    "start": "<!-- company:card:start (managed by doc-bot — do not edit inside) -->",
+    "end": "<!-- company:card:end -->"
+  },
+  "claudeMarkers": {
+    "start": "<!-- company:context:start (managed by doc-bot — do not edit inside) -->",
+    "end": "<!-- company:context:end -->"
+  },
+  "vars": { "prefix": "COMPANY_BOT_", "fallbackPrefixes": [] },
+  "review": {
+    "command": "/company-review",
+    "contractSource": { "repo": "<org>/<company>-dev", "path": "plugins/company/skills/dev-self-review/references/contract.md", "ref": null },
+    "requirements": { "repo": "<org>/<company>-docs" }
+  },
+  "planReview": {
+    "coreDocs": ["ecosystem/v2/00-overview.md", "ecosystem/v2/01-architecture.md"],
+    "componentsRepo": "<org>/<company>-dev"
+  },
+  "digest": {
+    "planRepo": "<org>/<company>-docs",
+    "products": {
+      "prefixes": [
+        { "prefix": "alpha-", "product": "Alpha" },
+        { "prefix": "beta-", "product": "Beta" }
+      ],
+      "overrides": { "widget-ui": "Alpha" },
+      "fallback": "Platform"
+    }
+  },
+  "stateRepo": "<org>/<company>-docs"
+}

@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+  # Runner: ubuntu-latest by default. The CI_RUNNER variable (repo or organization) — a JSON array of labels,
+  # e.g. ["self-hosted","linux"] — moves CI to your own runner without editing this file.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # A single job: the PR unblocks right after the last step, no separate aggregator needed. The ci-green
+  # name is convenient to make a required check in a ruleset. Steps run under !cancelled(): a failed test
+  # does not hide the others, and the job is still red if any step failed.
+  ci-green:
+    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Bot syntax
+        run: for f in bot/*.mjs; do node --check "$f"; done
+      - name: Bot config (config.json + config.local.json, brand guard)
+        if: ${{ !cancelled() }}
+        run: node bot/config.test.mjs
+      - name: Bot review logic
+        if: ${{ !cancelled() }}
+        run: node bot/review.test.mjs
+      - name: Bot digest logic
+        if: ${{ !cancelled() }}
+        run: node bot/digest.test.mjs
+      - name: Bot repo settings (bot variables)
+        if: ${{ !cancelled() }}
+        run: node bot/repo-settings.test.mjs
+      - name: Bot telemetry (OTLP spans + logs)
+        if: ${{ !cancelled() }}
+        run: node bot/telemetry.test.mjs
+      - name: Bot ingest (webhook entry + in-process queue)
+        if: ${{ !cancelled() }}
+        run: node bot/ingest.test.mjs
+      - name: Bot redeliver (delivery selection)
+        if: ${{ !cancelled() }}
+        run: node bot/redeliver.test.mjs
+      - name: Bot llm (LLM error classification, streaming, timeout)
+        if: ${{ !cancelled() }}
+        run: node bot/llm.test.mjs
+      - name: Bot language (PLATFORM_LOCALE, ru/en dictionary, prompts)
+        if: ${{ !cancelled() }}
+        run: node bot/i18n.test.mjs
+      - name: Bot acceptance criteria and plan merge gate (+ spec-check pattern parity)
+        if: ${{ !cancelled() }}
+        run: node bot/ac.test.mjs
+      - name: Bot norm slice and MAP publishing (+ spec-check label parity)
+        if: ${{ !cancelled() }}
+        run: node bot/norm.test.mjs
+      - name: Bot requirement front matter (+ spec-check parser parity)
+        if: ${{ !cancelled() }}
+        run: node bot/req-frontmatter.test.mjs
+      - uses: actions/setup-python@v5
+        if: ${{ !cancelled() }}
+        with:
+          python-version: '3.12'
+      - name: spec-check install
+        if: ${{ !cancelled() }}
+        run: pip install './tools/spec-check[test]'
+      - name: spec-check tests
+        if: ${{ !cancelled() }}
+        run: python -m pytest -q tools/spec-check
+      - name: spec-check norm (basis → requirements mirror and plans, record layout, profile checks)
+        if: ${{ !cancelled() }}
+        run: spec-check norm --docs .

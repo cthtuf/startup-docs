@@ -1,0 +1,111 @@
+name: digest
+
+# Daily and weekly digest of the organization's merged PRs (see bot/README.md, the PR digest section).
+# digest builds the report (GitHub → LLM → archive in doc-bot/state), notify sends the queue to Telegram.
+# Runs only in the repo that hosts the bot: variable DOCS_BOT_HOME=true. In the template and in forks
+# without it both jobs are skipped — otherwise every fork would send its own duplicate.
+# Runner: variable CD_RUNNER (JSON array of labels), else ubuntu-latest. The notify runner must reach
+# api.telegram.org.
+on:
+  # cron in UTC. The weekly line is matched below in PERIOD — change both together.
+  schedule:
+    - cron: '0 14 * * *'    # daily (for the past 24 hours)
+    - cron: '0 10 * * 5'   # Friday — weekly
+  workflow_dispatch:
+    inputs:
+      period:
+        description: "Period: day — daily, week — weekly"
+        type: choice
+        required: true
+        default: day
+        options:
+          - day
+          - week
+      since:
+        description: "Window start, ISO (optional; default — from the previous mark)"
+        type: string
+        required: false
+      until:
+        description: "Window end, ISO (optional; default — now)"
+        type: string
+        required: false
+      send:
+        description: "false — preview in the summary only, no write and no send"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: digest
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    if: ${{ vars.DOCS_BOT_HOME == 'true' }}
+    runs-on: ${{ vars.CD_RUNNER && fromJSON(vars.CD_RUNNER) || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      # The same App as the webhook bot and reconcile: reads the organization's PRs, writes to doc-bot/state.
+      - name: Mint GitHub App installation token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.DOCS_BOT_APP_ID }}
+          private-key: ${{ secrets.DOCS_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Build digest
+        env:
+          GH_TOKEN:         ${{ steps.app.outputs.token }}
+          LLM_BASE_URL:     ${{ secrets.LLM_BASE_URL }}
+          LLM_MODEL:        ${{ secrets.LLM_MODEL }}
+          LLM_API_KEY:      ${{ secrets.LLM_API_KEY }}
+          DIGEST_LLM_MODEL: ${{ vars.DIGEST_LLM_MODEL }}
+          DIGEST_SINCE:     ${{ inputs.since }}
+          DIGEST_UNTIL:     ${{ inputs.until }}
+          DIGEST_SEND:      ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
+          PERIOD:           ${{ inputs.period || (github.event.schedule == '0 10 * * 5' && 'week' || 'day') }}
+          # Digest language — the PLATFORM_LOCALE variable of the repo or organization (e.g. en, ru); unset — en.
+          PLATFORM_LOCALE:  ${{ vars.PLATFORM_LOCALE }}
+        run: node bot/digest.mjs --period="$PERIOD"
+
+  notify:
+    needs: digest
+    # Runs even after a failed digest: sends the queue left by earlier runs. Does not run in preview mode.
+    if: ${{ !cancelled() && vars.DOCS_BOT_HOME == 'true' && (github.event_name == 'schedule' || inputs.send) }}
+    runs-on: ${{ vars.CD_RUNNER && fromJSON(vars.CD_RUNNER) || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Mint GitHub App installation token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.DOCS_BOT_APP_ID }}
+          private-key: ${{ secrets.DOCS_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Send pending digests to Telegram
+        env:
+          GH_TOKEN:           ${{ steps.app.outputs.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          # Group and topics are repo variables (Settings → Secrets and variables → Actions → Variables).
+          DIGEST_TG_CHAT_ID:         ${{ vars.DIGEST_TG_CHAT_ID }}
+          DIGEST_TG_TOPIC_ECOSYSTEM: ${{ vars.DIGEST_TG_TOPIC_ECOSYSTEM }}
+          DIGEST_TG_TOPIC_TASKS:     ${{ vars.DIGEST_TG_TOPIC_TASKS }}
+          DIGEST_TG_TOPIC_MARKETING: ${{ vars.DIGEST_TG_TOPIC_MARKETING }}
+          DIGEST_TG_TOPIC_QA:        ${{ vars.DIGEST_TG_TOPIC_QA }}
+          PLATFORM_LOCALE:           ${{ vars.PLATFORM_LOCALE }}
+        run: node bot/digest-notify.mjs

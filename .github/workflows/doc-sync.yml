@@ -1,0 +1,64 @@
+name: doc-sync-reconcile
+
+# Backfill / safety-net ONLY. The live path is the webhook bot (bot/server.mjs) — there is NO cron here
+# (no constant pull). Run this manually if a webhook was missed or to seed the baseline cards in repos that
+# have none. mode=effective only PRINTS each repo's effective bot settings (bot variables → config.json
+# defaults) and writes nothing.
+# Runs only in the repo that hosts the bot (variable DOCS_BOT_HOME=true). Runner: variable CD_RUNNER
+# (a JSON array of labels), else ubuntu-latest.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "reconcile = open PRs with cards; effective = only show the bot settings per repo"
+        type: choice
+        required: true
+        default: effective
+        options:
+          - effective
+          - reconcile
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: doc-sync
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: ${{ vars.DOCS_BOT_HOME == 'true' }}
+    runs-on: ${{ vars.CD_RUNNER && fromJSON(vars.CD_RUNNER) || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+
+      # One GitHub App, two consumers: the webhook bot and this reconcile. The installation token of the
+      # repo owner's organization can read the tracked repos and write the docs repo.
+      - name: Mint GitHub App installation token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.DOCS_BOT_APP_ID }}
+          private-key: ${{ secrets.DOCS_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Effective bot settings per repo (read-only)
+        if: inputs.mode == 'effective'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: node bot/effective.mjs
+
+      - name: Reconcile the card block in every org repo
+        if: inputs.mode == 'reconcile'
+        env:
+          GH_TOKEN:     ${{ steps.app.outputs.token }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}   # -> your LiteLLM
+          LLM_MODEL:    ${{ secrets.LLM_MODEL }}
+          LLM_API_KEY:  ${{ secrets.LLM_API_KEY }}    # budget-capped LiteLLM key
+          PLATFORM_LOCALE: ${{ vars.PLATFORM_LOCALE }}  # card language, same as the bot; unset — en
+        run: node bot/reconcile.mjs
