@@ -48,6 +48,7 @@ const ru = {
   'review.baseMerge': ({ base, approved }) =>
     `Только слияние базы \`${base}\` в одобренный \`${approved}\`, кода сверх одобренного нет.`,
   'review.baseMergeSummary': 'Только слияние базы в одобренный коммит.',
+  'review.notDocsPr': ({ kinds }) => `Ревью не выполнено: этот репозиторий ревьюит только документы (${kinds}), а PR не меняет ни одного из них. Нужен человек-ревьюер.`,
   'review.llmUnavailable': ({ reason, command }) => `Ревью не выполнено: LLM недоступна (\`${reason}\`). Повторить: \`${command}\``,
   'review.llmNoResponse': 'нет ответа',
   // The plan merge gate and AC coverage (ac.mjs) — deterministic findings, the bot enforces them.
@@ -145,6 +146,7 @@ const en = {
   'review.baseMerge': ({ base, approved }) =>
     `Only a merge of base \`${base}\` into the approved \`${approved}\`, no code beyond what was approved.`,
   'review.baseMergeSummary': 'Only a base merge into the approved commit.',
+  'review.notDocsPr': ({ kinds }) => `Review not done: this repository reviews only documents (${kinds}), and this PR changes none of them. A human reviewer is needed.`,
   'review.llmUnavailable': ({ reason, command }) => `Review not done: the LLM is unavailable (\`${reason}\`). Retry: \`${command}\``,
   'review.llmNoResponse': 'no response',
   // The plan merge gate and AC coverage (ac.mjs) — deterministic findings, the bot enforces them.

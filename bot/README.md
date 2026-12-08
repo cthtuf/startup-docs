@@ -228,22 +228,31 @@ a second engine: the `rc.mode` fork (`code` by default | `plan`) changes only th
 prompt**; everything else (the `pull_request`/`workflow_run` triggers, guards, dedup, `mapVerdictToGithub`,
 `createReview`, check-run) is shared — so plan PRs are also reviewed on every commit.
 
-- **Detecting docs PRs (`docKindsOf`):** three kinds — **plan** (`plans/<slug>.md`, top-level, NOT
+- **Detecting docs PRs (`docKindsOf`):** four kinds — **plan** (`plans/<slug>.md`, top-level, NOT
   `plans/<slug>/reviews/*`; or a `plan/`/`bugfix-plan/`/`bugfix/` head branch), **ecosystem** (`ecosystem/**/*.md`,
-  deletions included) and **requirement** (`requirements/<product>/REQ-n.md`). In `plan` mode the bot reviews a PR if
-  it has at least one kind; other PRs (bot code, workflows, images) are left alone. A mixed PR gets one review across all kinds.
+  deletions included), **requirement** (`requirements/<product>/REQ-n.md`) and **spec** (`spec/**`: records, vocabularies,
+  the format and its profiles; NOT the generated `MAP.<service>.md` / `matrix.<service>.json`). In `plan` mode the bot
+  reviews a PR if it has at least one kind; other PRs (bot code, workflows, images) are left alone — on the review command
+  the bot says so in a PR comment (`review.notDocsPr`) instead of only a log line. A mixed PR gets one review across all kinds.
 - **Material (`gatherPlanMaterial`):** from a clone at head — the changed plans / ecosystem docs / requirements in full;
   the `ecosystem/*` docs they cite (+ the core `planReview.coreDocs`; for an ecosystem edit — `ecosystem/README.md`
-  and the README/CHANGELOG of the version folder — the freeze rule); for an ecosystem or requirements edit — **the plans index**
+  and the README/CHANGELOG of the version folder — the freeze rule); for an ecosystem, requirements or spec edit — **the plans index**
   (`plans/*.md`: path — title, `planReview.maxPlansIndexBytes`). For requirements — the other active requirements
   of the same product and `all/` from the same repo at base (regardless of `review.requirements.enabled`, which controls
-  only mixing requirements into plan and code reviews). Plus the repo's `REVIEW.md` from base (the fork lens) and
+  only mixing requirements into plan and code reviews). For spec (`gatherSpecMaterial`, forge reads, no clone) — the changed
+  spec files at head and at base, the other record files of the touched `<product>/<domain>` at head, and a deterministic
+  **SPEC BASIS** section: the `req:` of the changed records against the requirements mirror at head (`loadRequirements`, as
+  the plan merge gate; best-effort). Plus the repo's `REVIEW.md` from base (the fork lens) and
   **`components.md`** from `planReview.componentsRepo` (best-effort: unset / missing → "no map", the review does not fail).
 - **Rules per kind** (`plan-review-prompt.md`): plan — the six lenses below; ecosystem — the same lenses on the new text +
   the freeze rule, no contradiction with the active docs, plans that rely on what changed; requirement — the form
   (`id/title/status/domain`, a testable MUST, `supersedes` pairs), conflicts with other requirements and with the ecosystem,
   divergence from what already exists (`components.md`) and is planned. Whether a requirement is the right business call is the
-  owner's decision, not a finding.
+  owner's decision, not a finding. spec — meaning, not format (`spec-check norm` in CI owns the format): (a) an `active` record's
+  definition/statement, deletion or status change cites a `decision:` or comes as a supersede, else `request_changes`;
+  (b) `basis` REQs exist and are active (the SPEC BASIS facts); (c) no contradiction with active requirements or records;
+  (d) a pure format migration (texts byte-identical, only the layout moved) is approved without nitpicks. An oversized
+  spec PR gets the usual «prompt too large — a human is needed» comment.
 - **Six lenses (`plan-review-prompt.md`, output in the `PLATFORM_LOCALE` language):** (1) conformance to the ecosystem/architecture v2;
   (2) domain separation (logic in the right layer; fork → generalizable code upstream); (3) **reuse-over-reinvent**
   (the main one — extend what exists rather than breed new things; a silent addition = `request_changes`);
@@ -542,7 +551,7 @@ so it cannot turn its own review off.
 | variable (with the default prefix) | values | default | what it does |
 |---|---|---|---|
 | `DOCS_BOT_REVIEW` | `true`/`false` | `true` | PR review in the repo |
-| `DOCS_BOT_REVIEW_MODE` | `code`/`plan` | `code` | `plan` — review of the docs repo: plans, ecosystem, requirements |
+| `DOCS_BOT_REVIEW_MODE` | `code`/`plan` | `code` | `plan` — review of the docs repo: plans, ecosystem, requirements, spec |
 | `DOCS_BOT_REVIEW_SYNC` | `true`/`false` | `false` | a full LLM review of fork `sync/upstream-*` PRs |
 | `DOCS_BOT_REVIEW_SYNC_APPROVE` | `true`/`false` | `true` | with `…REVIEW_SYNC=false`: approve `sync/upstream-*` PRs without the LLM (`false` — skip) |
 | `DOCS_BOT_REVIEW_BASE_MERGE_APPROVE` | `true`/`false` | `true` | approve without the LLM a push that only merged the base into the approved head (`false` — a full review) |

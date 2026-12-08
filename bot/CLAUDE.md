@@ -29,7 +29,7 @@ or `kubernetes` (a pod in the cluster, GitHub sends the webhook straight to the 
 | `sweep.mjs` | walk of open PRs without a bot review on head → a synthetic `pull_request` into the queue | `sweepTargets`, `sweepJob`, `runSweep` |
 | `ingest.mjs` | HTTP entry of both runtimes + the process queue (retries, `{at:'dropped'/'dead'}`) | `createRequestHandler`, `createInbox`, `webhookJob` |
 | `redeliver.mjs` | redelivery of App webhooks (`--failed-since` / `--ids`) | `selectFailed`, `selectByIds` |
-| `review.mjs` | the whole PR/plan review path + approval of fork syncs | `reviewGateDecision`, `commandGateDecision`, `handleReviewGate`, `handleReviewCommand`, `reviewOnePull`, `syncApproveOnePull`, `normalizeEvent`, `mapVerdictToGithub`, `escalateFindings`, `verifyHumanCall`, `formatPriorThread`, `applyDeterministic` |
+| `review.mjs` | the whole PR/docs review path (plans, ecosystem, requirements, spec) + approval of fork syncs | `reviewGateDecision`, `commandGateDecision`, `handleReviewGate`, `handleReviewCommand`, `reviewOnePull`, `syncApproveOnePull`, `normalizeEvent`, `mapVerdictToGithub`, `escalateFindings`, `verifyHumanCall`, `formatPriorThread`, `applyDeterministic`, `docKindsOf`, `specBasisCheck` |
 | `ac.mjs` | plan header, the acceptance-criteria table, test tags and e2e `covers`, the plan merge gate, AC coverage of a checkout — the patterns `tools/spec-check` mirrors | `parsePlanHeader`, `parseAcTable`, `planGate`, `acCoverage`, `planRefOf`, `scanAcTags` |
 | `norm.mjs` | the norm slice of a code review: `spec-binding.yaml` at head, record ids from the diff's labels, the touched records at the pinned docs SHA — the label patterns `tools/spec-check` mirrors | `parseBinding`, `touchedCandidates`, `sliceRecords`, `selectNorm`, `renderNormSection`, `loadNormSlice` |
 | `publish-map.mjs` | MAP publishing: the last step of `.github/workflows/spec-map.yml` — a service's `spec-check map` output → a `doc-bot/spec-map-<service>` PR in the docs repo (card path) | `publishPlan`, `allowedPath`, `readOut` |
@@ -48,7 +48,7 @@ or `kubernetes` (a pod in the cluster, GitHub sends the webhook straight to the 
 | `config.local.example.json` | an example fork file (all instance values); the template has no `config.local.json` | — |
 | `config.test.mjs` / `review.test.mjs` / `repo-settings.test.mjs` / `telemetry.test.mjs` / `ingest.test.mjs` / `redeliver.test.mjs` / `llm.test.mjs` / `i18n.test.mjs` / `digest.test.mjs` / `ac.test.mjs` / `norm.test.mjs` / `req-frontmatter.test.mjs` / `forge.test.mjs` / `sweep.test.mjs` | **offline** unit tests of the pure logic (`base-merge.mjs` is in `review.test.mjs`); the first import is `test-env.mjs` — tests run on the template defaults | — |
 | `config.json` | neutral defaults: thresholds, `review.*` / `card.enabled` / `card.autoMerge`, `ingest.concurrency`, `vars.prefix`, `brand` | — |
-| `*.md` prompts | `prompt.md` (card) / `plan-review-prompt.md` (6 lenses) / `verify-prompt.md` (findings skeptic) / `verify-human-prompt.md` (human-call skeptic) / `template.md` (`template.ru.md` for `ru`) — each is `COPY`'d in the `Dockerfile`; the code-review prompt is `contract.md` from `review.contractSource`, loaded on every review (unset → code review is skipped); instance values are `{{ECOSYSTEM}}`/`{{ORG}}`/`{{PRODUCT}}`… placeholders from the config | — |
+| `*.md` prompts | `prompt.md` (card) / `plan-review-prompt.md` (6 lenses + the ecosystem / requirement / norm-record sections) / `verify-prompt.md` (findings skeptic) / `verify-human-prompt.md` (human-call skeptic) / `template.md` (`template.ru.md` for `ru`) — each is `COPY`'d in the `Dockerfile`; the code-review prompt is `contract.md` from `review.contractSource`, loaded on every review (unset → code review is skipped); instance values are `{{ECOSYSTEM}}`/`{{ORG}}`/`{{PRODUCT}}`… placeholders from the config | — |
 
 **There is no repo list.** The bot serves every repo of the `cfg.org` organization; overrides are GitHub Actions variables
 `<vars.prefix>*`, `DOCS_BOT_*` by default (repo → organization → `config.json`), read on every webhook (`loadRepoMeta`) and put into
@@ -66,7 +66,7 @@ offline tests; **I/O functions** only orchestrate them and talk to the network.
   `applyHumanVerifyResult`, `formatPriorThread`, `priorThreadSection`,
   `ownersForPaths`, `isPlanPR`, `buildReviewUserMessage`, `heuristicPlanDocs`, `syncApproveBody`,
   `parseRequirementFile`, `selectActiveRequirements`, `renderRequirementsSection`, `planGateFindings`, `acFindings`,
-  `applyDeterministic`; everything in `ac.mjs` except `scanAcTags` (tests — `ac.test.mjs`); everything in `norm.mjs` except `loadBinding`/`loadNormSlice` and the pure part of `publish-map.mjs` (tests — `norm.test.mjs`).
+  `applyDeterministic`, `docKindsOf`, `buildPlanReviewUserMessage`, `specRecordsOf`, `specBasisCheck`, `specBasisSection`, `namedTexts`; everything in `ac.mjs` except `scanAcTags` (tests — `ac.test.mjs`); everything in `norm.mjs` except `loadBinding`/`loadNormSlice` and the pure part of `publish-map.mjs` (tests — `norm.test.mjs`).
 - I/O (throw on **transient** failures → the queue retries; terminal conditions → `{ignored}`/`{skipped}`):
   `handleReviewGate`, `handleReviewCommand`, `reviewOnePull`, `syncApproveOnePull`, `handlePush`, `syncRepoRange`.
 
@@ -173,7 +173,8 @@ flowchart TD
   `<think>…</think>` and `json` code fences — `parseReviewJson`/`parseVerifyJson` strip them.
 - **The review LLM is a reasoning model** (`REVIEW_LLM_MODEL`, e.g. DeepSeek-v4-pro), `stream:true`,
   `temperature` is omitted. Run LiteLLM with `drop_params:true`.
-- **The `docs` repo: `<prefix>CARD=false`** (no card) + `<prefix>REVIEW_MODE=plan` (reviews only `plans/*.md`).
+- **The `docs` repo: `<prefix>CARD=false`** (no card) + `<prefix>REVIEW_MODE=plan` (reviews only docs PRs — `docKindsOf`: plans,
+  `ecosystem/`, `requirements/`, `spec/` without the generated MAP/matrix; the review command on any other PR gets a `review.notDocsPr` comment).
 - **Telemetry does not change control flow.** `span()` rethrows the error as is; an export failure is written to
   the raw `console` and does not fail the message. `flush()` goes BEFORE the trigger answer (after the answer the container is frozen).
   Wrap a new review step in `span('review.<step>', …)`; HTTP calls and `console.*` land in the trace by themselves.
