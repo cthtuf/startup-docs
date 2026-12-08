@@ -38,6 +38,9 @@ const ru = {
   'review.noExplanation': 'без пояснения',
   'review.humanCallDismissed': ({ why }) => `Вопрос к человеку снят проверкой: ${why}`,
   'review.humanLookNeeded': ({ mentions, why }) => `cc ${mentions} — нужен человеческий взгляд${why}.`,
+  'review.partialDiff': ({ count, list }) => `⚠️ Дифф слишком большой: бот не видел патч целиком в ${count} файл(ах) — ${list}. Эту часть нужно посмотреть человеку (или разбейте PR).`,
+  'review.contextDropped': ({ what }) => `ℹ️ Ради лимита запроса к LLM из контекста ревью убрано: ${what} (reuse — индекс переиспользования, files — целые тела изменённых файлов); ревью шло по диффу.`,
+  'review.promptTooLarge': ({ kb, maxKb, command }) => `Ревью не выполнено: материал PR не помещается в запрос к LLM (${kb} KB при лимите ${maxKb} KB) даже без вспомогательного контекста. Нужен человек-ревьюер — или разбейте PR на части. Повторить: \`${command}\``,
   'review.syncApprove': ({ headRef }) =>
     `Синк апстрима в форк (ветка \`${headRef}\`): код уже прошёл ревью в апстриме, бот аппрувит без ревью. ` +
     'Разрешение конфликтов проверяет самопроверка скилла dev-sync-forks.',
@@ -132,6 +135,9 @@ const en = {
   'review.noExplanation': 'no explanation given',
   'review.humanCallDismissed': ({ why }) => `The call for a human was withdrawn by the check: ${why}`,
   'review.humanLookNeeded': ({ mentions, why }) => `cc ${mentions} — a human look is needed${why}.`,
+  'review.partialDiff': ({ count, list }) => `⚠️ The diff is too large: the bot did not see the whole patch of ${count} file(s) — ${list}. A human has to look at that part (or split the PR).`,
+  'review.contextDropped': ({ what }) => `ℹ️ To fit the LLM request limit, dropped from the review context: ${what} (reuse — the reuse index, files — whole changed-file bodies); the review ran on the diff.`,
+  'review.promptTooLarge': ({ kb, maxKb, command }) => `Review not done: the PR material does not fit the LLM request (${kb} KB, limit ${maxKb} KB) even without the auxiliary context. A human reviewer is needed — or split the PR. Retry: \`${command}\``,
   'review.syncApprove': ({ headRef }) =>
     `Upstream sync into a fork (branch \`${headRef}\`): the code was already reviewed upstream, the bot approves without a review. ` +
     'Conflict resolution is checked by the dev-sync-forks skill self-check.',

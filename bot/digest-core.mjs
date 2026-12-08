@@ -115,14 +115,14 @@ export function searchQuery(org, { from, to }) {
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
 // The plans repository from config.json → digest.planRepo ("<org>/<name>"): links `<name>#NNN`,
-// `github.com/<org>/<name>/pull/NNN` and files `<name>/plans/<slug>.md`. Not set — no plans. Pure.
+// `<forge>/<org>/<name>/pull/NNN` (GitHub) or `…/pulls/NNN` (Forgejo) and files `<name>/plans/<slug>.md`. Not set — no plans. Pure.
 export function planPatterns(planRepo) {
   const [org, name] = String(planRepo ?? '').split('/');
   if (!org || !name) return null;
   return {
     nums: [
       new RegExp(`\\b${escapeRe(name)}#(\\d+)\\b`, 'gi'),
-      new RegExp(`github\\.com\\/${escapeRe(org)}\\/${escapeRe(name)}\\/pull\\/(\\d+)`, 'gi'),
+      new RegExp(`\\/${escapeRe(org)}\\/${escapeRe(name)}\\/pulls?\\/(\\d+)`, 'gi'),
     ],
     file: new RegExp(`${escapeRe(name)}\\/plans\\/([\\w.-]+)\\.md`, 'gi'),
   };
@@ -330,7 +330,7 @@ function normalizeSection(s, allowed) {
 // --- Render --------------------------------------------------------------------------------------------
 
 export function refLabel(url) {
-  const m = /github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/.exec(url);
+  const m = /\/\/[^/]+\/[^/]+\/([^/]+)\/pulls?\/(\d+)/.exec(url);
   return m ? `${m[1]}#${m[2]}` : url;
 }
 

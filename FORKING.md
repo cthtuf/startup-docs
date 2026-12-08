@@ -58,7 +58,9 @@ startup-docs                    the method template (this repository)
    - **`requirements/`** (`requirements/all/`, then per product);
    - **norm records** in `spec/all/` and per product (see [spec/README.md](spec/README.md));
    - the **bot configuration** (`bot/config.local.json` and repository/organization variables, see
-     [`bot/README.md`](bot/README.md)), including `PLATFORM_LOCALE` for the bot's output language;
+     [`bot/README.md`](bot/README.md)), including `PLATFORM_LOCALE` for the bot's output language and the forge
+     (`FORGE=github|forgejo`, see [Forge providers](bot/README.md#forge-providers-forge)): a fork picks it by
+     configuration and does not patch `bot/`;
    - the **`REVIEW.md` overlay** — repository-specific refinements on top of the base text;
    - its **glossary tables** in `i18n/glossary.md` (platform terms, product names, domain terms).
 3. **Register the fork in the skills.** In the company's fork of the skills repository, put the fork's

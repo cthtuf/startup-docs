@@ -2,8 +2,9 @@
 // GitHub App webhook (push to any org repo's working branch) -> diff before..after ->
 // LLM regenerates the card -> upsert the card block (cardMarkers, e.g. docs-bot:card) in README (CLAUDE.md gets a static pointer
 // seeded once) -> open/refresh a doc-bot/card PR IN THAT repo, with the merger as reviewer.
-// Loop-guard: ignore pushes authored by a bot (the bot's own commits) + the doc-bot/card branch is
-// not the default branch, so its commits are ignored anyway.
+// Loop-guard: ignore pushes authored by a bot (the bot's own commits, incl. its merges of card PRs; on Forgejo the
+// bot is known by BOT_LOGIN) + the doc-bot/card branch is not the default branch, so its commits are ignored anyway.
+// The forge (GitHub App or Forgejo bot user) is chosen by FORGE (forge/index.mjs); everything below is forge-neutral.
 //
 // Two ingest paths, one per runtime (infra docs_bot.runtime; routing lives in ingest.mjs):
 //   serverless — API Gateway (cloud_ymq, payload_format_type=request) puts the webhook into a Message Queue
@@ -15,12 +16,13 @@
 // Either way handleMessage verifies the HMAC over the EXACT body bytes, then dispatches by event.
 
 import http from 'node:http';
-import crypto from 'node:crypto';
 import { CONFIG, brand } from './config.mjs';
-import { installationToken } from './github-app.mjs';
-import { makeLlm, syncRepoRange, ensurePR, mergeCardPR, requestReviewer, commitComment, LlmError } from './core.mjs';
+import { createForge } from './forge/index.mjs';
+import { isBotUser } from './forge/common.mjs';
+import { makeLlm, syncRepoRange, LlmError } from './core.mjs';
 import { handleReviewGate, handleReviewCommand } from './review.mjs';
-import { loadRepoMeta, cardEnabled, sameOrg } from './repo-settings.mjs';
+import { cardEnabled, sameOrg } from './repo-settings.mjs';
+import { runSweep } from './sweep.mjs';
 import {
   createInbox, createRequestHandler, lastYmqAttempt, lastInboxAttempt, DEFAULT_RETRY_DELAYS_MS, DEFAULT_MAX_RECEIVE_COUNT,
 } from './ingest.mjs';
@@ -39,9 +41,9 @@ if (!cfg.org) throw new Error('config: org is not set — put it into bot/config
 if (!cfg.stateRepo) throw new Error('config: stateRepo is not set — put it into bot/config.local.json (or env BOT_STATE_REPO)');
 const PORT = process.env.PORT || 8080;
 
-const APP_ID = process.env.GITHUB_APP_ID;
-const APP_KEY = (process.env.GITHUB_APP_PRIVATE_KEY || '').replace(/\\n/g, '\n');
-const WEBHOOK_SECRET = process.env.GITHUB_WEBHOOK_SECRET;
+// GitHub (App) or Forgejo (the bot user's token) — by FORGE; past this point the core does not tell them apart.
+const forge = createForge();
+const hook = forge.webhook;
 const llm = makeLlm({
   base: process.env.LLM_BASE_URL,
   key: process.env.LLM_API_KEY,
@@ -76,19 +78,9 @@ const verifyLlm = makeLlm({
   timeoutMs: cfg.review?.requestTimeoutMs ?? 570000,
 });
 
-function verifySignature(sig, rawBody) {
-  if (!sig || !WEBHOOK_SECRET) return false;
-  const expected = 'sha256=' + crypto.createHmac('sha256', WEBHOOK_SECRET).update(rawBody).digest('hex');
-  try {
-    return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
-  } catch {
-    return false;
-  }
-}
-
 // cfg — a copy of the config for this message (with its repo settings), not the module one: jobs run in parallel.
 async function handlePush(payload, cfg) {
-  if (payload.sender?.type === 'Bot') return { ignored: 'bot push (loop-guard)' };
+  if (isBotUser(payload.sender?.type, payload.sender?.login, cfg.review?.botLogin)) return { ignored: 'bot push (loop-guard)' };
   const repoName = payload.repository?.name;
   const branch = (payload.ref || '').replace('refs/heads/', '');
   if (!repoName) return { ignored: 'no repository' };
@@ -102,23 +94,23 @@ async function handlePush(payload, cfg) {
 
   const merger = payload.sender?.login;
   const full = `${cfg.org}/${repoName}`;
-  const token = await installationToken(APP_ID, APP_KEY, full);
-  const res = await syncRepoRange({ token, llm, cfg, repoName, base: payload.before, head: payload.after });
+  const token = await forge.tokenFor(full);
+  const res = await syncRepoRange({ forge, token, llm, cfg, repoName, base: payload.before, head: payload.after });
 
   if (res.tooLarge) {
     const note = t('card.tooLarge', { files: res.changedFiles, lines: res.diffLines, maxFiles: res.maxFiles, maxLines: res.maxLines });
-    await commitComment(token, full, payload.after, note);
+    await forge.commitComment(token, full, payload.after, note);
     return { skipped: 'too_large', repo: full };
   }
   if (!res.wrote) return { repo: full, unchanged: true, flags: res.flags };
 
   const flags = res.flags || [];
   const body = t('card.prBody', { full, merger: merger || 'unknown', flags: flags.map((f) => `- ${f}`).join('\n') });
-  const pr = await ensurePR(token, full, cfg.prBranch, res.branch, `docs: sync ${brand().tag} card (README)`, body);
-  if (cfg.card?.autoMerge && (await mergeCardPR(token, full, pr.number, cfg.prBranch, cfg.card.mergeMethod))) {
+  const pr = await forge.ensurePR(token, full, cfg.prBranch, res.branch, `docs: sync ${brand().tag} card (README)`, body);
+  if (cfg.card?.autoMerge && (await forge.mergeCardPR(token, full, pr.number, cfg.prBranch, cfg.card.mergeMethod))) {
     return { synced: full, pr: pr.url, merged: true, flags };
   }
-  const reviewer = (await requestReviewer(token, full, pr.number, merger)) ? merger : null;
+  const reviewer = (await forge.requestReviewer(token, full, pr.number, merger)) ? merger : null;
   return { synced: full, pr: pr.url, reviewer, flags };
 }
 
@@ -158,59 +150,85 @@ async function handleQueueEvent(event) {
 // Returns true when the message must be redelivered (transient failure). lastAttempt — the queue gives up
 // after this one (review.mjs then tells the PR the LLM is unavailable instead of a silent DLQ).
 async function handleMessage(body, s, { lastAttempt = false } = {}) {
-  try {
+  return guarded(s, async () => {
     const req = JSON.parse(body); // request-JSON from cloud_ymq (payload_format_type: request)
     const raw = req.isBase64Encoded
       ? Buffer.from(req.body || '', 'base64')
       : Buffer.from(req.body || '', 'utf8');
-    if (!verifySignature(pickHeader(req, 'x-hub-signature-256'), raw)) {
+    if (!forge.verifySignature(pickHeader(req, hook.signatureHeader), raw)) {
       console.warn('docs-bot: bad signature — dropping message');
       s.setAttributes({ 'bot.outcome': 'bad signature' });
       return false; // drop, no retry
     }
-    const ghEvent = pickHeader(req, 'x-github-event');
-    const payload = JSON.parse(raw.toString('utf8'));
-    // Identify the webhook BEFORE any work (loadRepoMeta can throw) — shows what each billed invocation carried:
-    // event type + repo + action (e.g. workflow_run/requested from a nightly cron = an ignored-but-billed call).
-    console.log(JSON.stringify({ at: 'msg', ghEvent, repo: payload.repository?.full_name, action: payload.action, sender: payload.sender?.login, delivery: pickHeader(req, 'x-github-delivery') }));
-    s.setAttributes({
-      'github.event': ghEvent,
-      'github.repo': payload.repository?.full_name,
-      'github.action': payload.action,
-      'github.sender': payload.sender?.login,
-      'github.delivery': pickHeader(req, 'x-github-delivery'),
-      'github.pr': payload.pull_request?.number ?? payload.issue?.number,
-    });
-    // Every repo of cfg.org is in scope — there is no repo list. Per-repo overrides come fresh from the
-    // repo's bot variables (vars.prefix, e.g. DOCS_BOT_*) (repo → org → config.json defaults), so a new repo works with zero setup
-    // and an override needs no commit or redeploy. A transient fetch failure THROWS to the per-message catch
-    // → retry; a missing "Variables: Read" permission degrades to the defaults (logged as warnings).
-    // Repo settings go into a copy of the config, not into the shared cfg: in the kubernetes runtime messages are
-    // processed in parallel (ingest.concurrency), and a shared cfg.repos would hand repo A's settings to repo B's review.
-    let mcfg = cfg;
-    if (['push', 'workflow_run', 'pull_request', 'issue_comment'].includes(ghEvent)) {
-      const repo = payload.repository;
-      if (!repo?.name || !sameOrg(repo.owner?.login, cfg.org)) {
-        console.log(JSON.stringify({ ignored: `repo ${repo?.full_name} outside org ${cfg.org}` }));
-        s.setAttributes({ 'bot.outcome': 'ignored: outside org' });
-        return false;
-      }
-      const st = await span('settings.load', async () => loadRepoMeta(await installationToken(APP_ID, APP_KEY, `${cfg.org}/${repo.name}`), cfg, repo.name));
-      mcfg = { ...cfg, repos: { [repo.name]: st.meta } };
-      // Which layer decided each override — answers "why did the bot stay silent here" from the logs alone.
-      console.log(JSON.stringify({ at: 'settings', repo: repo.name, meta: st.meta, sources: st.sources, warnings: st.warnings }));
-    }
-    let out;
-    if (ghEvent === 'push') out = await handlePush(payload, mcfg);
-    else if (ghEvent === 'workflow_run' || ghEvent === 'pull_request') {
-      out = await handleReviewGate({ event: ghEvent, payload, llm: reviewLlm, verifyLlm, cfg: mcfg, appId: APP_ID, appKey: APP_KEY, lastAttempt });
-    } else if (ghEvent === 'issue_comment') {
-      // A review command (review.command) comment on a PR → forced re-review with the human's extra context.
-      out = await handleReviewCommand({ payload, llm: reviewLlm, verifyLlm, cfg: mcfg, appId: APP_ID, appKey: APP_KEY, lastAttempt });
-    } else out = { ignored: `event ${ghEvent}` };
-    console.log(JSON.stringify(out));
-    s.setAttributes({ 'bot.outcome': outcomeOf(out) });
+    // A Forgejo webhook is normalised to GitHub's shape (synchronized → synchronize), then the path is one.
+    const { event, payload } = forge.normalizeEvent(pickHeader(req, hook.eventHeader), JSON.parse(raw.toString('utf8')));
+    return processEvent(event, payload, s, { lastAttempt, delivery: pickHeader(req, hook.deliveryHeader) });
+  });
+}
+
+// A sweep job (sweep.mjs): a synthetic pull_request event the bot built from the API — no signature needed.
+function handleSweepJob(job, s, { lastAttempt = false } = {}) {
+  return guarded(s, () => processEvent(job.event, job.payload, s, { lastAttempt, delivery: job.delivery }));
+}
+
+// Settings of the event's repo into a COPY of the config, or the reason to ignore the event.
+async function repoConfig(event, payload) {
+  if (!['push', 'workflow_run', 'pull_request', 'issue_comment'].includes(event)) return { mcfg: cfg };
+  const repo = payload.repository;
+  if (!repo?.name || !sameOrg(repo.owner?.login, cfg.org)) return { ignored: `repo ${repo?.full_name} outside org ${cfg.org}`, outcome: 'ignored: outside org' };
+  // Mirrors (Forgejo) are someone else's code, read-only: no cards, no reviews.
+  if (!forge.inScope(repo)) return { ignored: `repo ${repo.full_name} is a mirror`, outcome: 'ignored: mirror' };
+  const st = await span('settings.load', async () => forge.loadRepoMeta(await forge.tokenFor(`${cfg.org}/${repo.name}`), cfg, repo.name));
+  // Which layer decided each override — answers "why did the bot stay silent here" from the logs alone.
+  console.log(JSON.stringify({ at: 'settings', repo: repo.name, meta: st.meta, sources: st.sources, warnings: st.warnings }));
+  return { mcfg: { ...cfg, repos: { [repo.name]: st.meta } } };
+}
+
+async function processEvent(event, payload, s, { lastAttempt, delivery }) {
+  // Identify the webhook BEFORE any work (loadRepoMeta can throw) — shows what each billed invocation carried:
+  // event type + repo + action (e.g. workflow_run/requested from a nightly cron = an ignored-but-billed call).
+  console.log(JSON.stringify({ at: 'msg', ghEvent: event, repo: payload.repository?.full_name, action: payload.action, sender: payload.sender?.login, delivery }));
+  s.setAttributes({
+    'github.event': event,
+    'github.repo': payload.repository?.full_name,
+    'github.action': payload.action,
+    'github.sender': payload.sender?.login,
+    'github.delivery': delivery,
+    'github.pr': payload.pull_request?.number ?? payload.issue?.number,
+    'forge.kind': forge.kind,
+  });
+  // Every repo of cfg.org is in scope — there is no repo list. Per-repo overrides come fresh from the
+  // repo's bot settings (GitHub: variables vars.prefix, e.g. DOCS_BOT_*; Forgejo: bot/settings.json) (repo → org →
+  // config.json defaults), so a new repo works with zero setup and an override needs no commit or redeploy. A
+  // transient fetch failure THROWS to the per-message catch → retry; a missing "Variables: Read" permission
+  // degrades to the defaults (logged as warnings).
+  // Repo settings go into a copy of the config, not into the shared cfg: in the kubernetes runtime messages are
+  // processed in parallel (ingest.concurrency), and a shared cfg.repos would hand repo A's settings to repo B's review.
+  const { mcfg, ignored, outcome } = await repoConfig(event, payload);
+  if (ignored) {
+    console.log(JSON.stringify({ ignored }));
+    s.setAttributes({ 'bot.outcome': outcome });
     return false;
+  }
+  const out = await dispatch(event, payload, mcfg, lastAttempt);
+  console.log(JSON.stringify(out));
+  s.setAttributes({ 'bot.outcome': outcomeOf(out) });
+  return false;
+}
+
+function dispatch(event, payload, mcfg, lastAttempt) {
+  const common = { payload, llm: reviewLlm, verifyLlm, cfg: mcfg, forge, lastAttempt };
+  if (event === 'push') return handlePush(payload, mcfg);
+  if (event === 'workflow_run' || event === 'pull_request') return handleReviewGate({ event, ...common });
+  // A review command (review.command) comment on a PR → forced re-review with the human's extra context.
+  if (event === 'issue_comment') return handleReviewCommand(common);
+  return { ignored: `event ${event}` };
+}
+
+// Processing error → retry needed (true) or acknowledge the message (false).
+async function guarded(s, fn) {
+  try {
+    return await fn();
   } catch (e) {
     // A terminal LLM refusal outside the review path (card regeneration): a retry won't help (balance, key) —
     // acknowledge. The review path already turned it into a PR comment (review.mjs → llmUnavailable).
@@ -221,7 +239,7 @@ async function handleMessage(body, s, { lastAttempt = false } = {}) {
     }
     console.error('docs-bot: message failed — will retry:', e);
     s.recordException(e).setAttributes({ 'bot.outcome': 'failed: will retry' });
-    return true; // transient (LLM / GitHub / network) => NACK => redelivery => DLQ
+    return true; // transient (LLM / forge / network) => NACK => redelivery => DLQ
   }
 }
 
@@ -248,11 +266,24 @@ const inbox = createInbox({
       'github.delivery': job.delivery,
       'ingest.attempt': attempt,
       'queue.last_attempt': lastAttempt,
-    }, (s) => handleMessage(job.body, s, { lastAttempt }));
+    }, (s) => (job.payload ? handleSweepJob(job, s, { lastAttempt }) : handleMessage(job.body, s, { lastAttempt })));
   },
 });
 
-const server = http.createServer(createRequestHandler({ inbox, verifySignature, handleQueueEvent, flush }));
+const server = http.createServer(createRequestHandler({
+  inbox, verifySignature: forge.verifySignature, handleQueueEvent, flush,
+  eventHeader: hook.eventHeader, signatureHeader: hook.signatureHeader, deliveryHeader: hook.deliveryHeader,
+}));
+
+// Sweep (sweep.mjs): every sweep.intervalMs it queues open PRs without a bot review on the current head — this
+// brings back events lost on a pod restart, and on Forgejo, which has no redelivery, it is the only way.
+// kubernetes runtime only: in serverless the container is frozen between calls.
+if (cfg.sweep?.enabled) {
+  const tick = () => span('sweep', () => runSweep({ forge, cfg, enqueue: (job) => inbox.push(job) }))
+    .then((r) => console.log(JSON.stringify({ at: 'sweep', ...r })))
+    .catch((e) => console.error('docs-bot: sweep failed:', e));
+  setInterval(tick, cfg.sweep.intervalMs ?? 900000).unref();
+}
 
 // Kubernetes sends SIGTERM before stopping the pod: we stop taking webhooks (503, readiness fails), finish what
 // was started, and log what was not as {at:'dropped'} — redeliver.mjs brings it back. The pod's

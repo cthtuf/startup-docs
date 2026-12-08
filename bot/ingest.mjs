@@ -2,11 +2,13 @@
 //
 //   serverless — the Yandex API gateway puts the webhook into YMQ, a trigger brings the {messages:[…]} envelope here;
 //                the queue, retries and DLQ live in YMQ, the container answers with a status for the outcome of the whole batch.
-//   kubernetes — GitHub calls directly (Ingress → pod). The signature is checked before the queue, we answer 202 at once
-//                (GitHub's delivery deadline is 10 s), the work runs in the process queue (createInbox).
+//   kubernetes — the forge calls directly (GitHub — through Ingress, Forgejo — from inside the cluster). The signature
+//                is checked before the queue, we answer 202 at once (GitHub's delivery deadline is 10 s), the work runs
+//                in the process queue (createInbox).
 //
-// Told apart by the request itself: a direct webhook carries X-GitHub-Event, a trigger envelope does not. There is no
-// env switch: in serverless the gateway routes nothing to the container, the direct entry just sits idle.
+// Told apart by the request itself: a direct webhook carries the event header (X-GitHub-Event / X-Forgejo-Event —
+// the forge provider names the headers), a trigger envelope does not. There is no env switch: in serverless the
+// gateway routes nothing to the container, the direct entry just sits idle.
 // The module has no side effects on import — server.mjs plugs in the real verify/handle/flush.
 
 export const DEFAULT_RETRY_DELAYS_MS = [60000, 300000];
@@ -123,14 +125,17 @@ function header(req, name) {
   return Array.isArray(v) ? v[0] : v;
 }
 
+// The GitHub (default) and Forgejo webhook headers that travel with the job; the rest are dropped.
+export const GITHUB_HOOK = { eventHeader: 'x-github-event', deliveryHeader: 'x-github-delivery', signatureHeader: 'x-hub-signature-256' };
+const HOOK_HEADERS = [...Object.values(GITHUB_HOOK), 'x-forgejo-event', 'x-forgejo-delivery', 'x-forgejo-signature'];
+
 // Direct webhook → queue job. The job body is the same request JSON the gateway puts into YMQ
 // (payload_format_type=request), so the same handleMessage parses it as a queue message.
-export function webhookJob(headers, raw) {
-  const pick = ['x-github-event', 'x-github-delivery', 'x-hub-signature-256'];
-  const h = Object.fromEntries(pick.map((k) => [k, header({ headers }, k)]).filter(([, v]) => v));
+export function webhookJob(headers, raw, hook = GITHUB_HOOK) {
+  const h = Object.fromEntries(HOOK_HEADERS.map((k) => [k, header({ headers }, k)]).filter(([, v]) => v));
   return {
-    delivery: h['x-github-delivery'],
-    event: h['x-github-event'],
+    delivery: h[hook.deliveryHeader],
+    event: h[hook.eventHeader],
     body: JSON.stringify({ headers: h, body: raw.toString('base64'), isBase64Encoded: true }),
   };
 }
@@ -142,13 +147,13 @@ function reply(res, status, text, type) {
 
 // Direct webhook: signature → queue → 202. GitHub shows 401 and 503 as a failed delivery — it can be
 // redelivered (redeliver.mjs --failed-since).
-function acceptWebhook(req, res, raw, { inbox, verifySignature, log }) {
+function acceptWebhook(req, res, raw, { inbox, verifySignature, log, hook }) {
   if (inbox.draining) return reply(res, 503, 'shutting down');
-  if (!verifySignature(header(req, 'x-hub-signature-256'), raw)) {
-    log({ at: 'webhook', rejected: 'bad signature', delivery: header(req, 'x-github-delivery') });
+  if (!verifySignature(header(req, hook.signatureHeader), raw)) {
+    log({ at: 'webhook', rejected: 'bad signature', delivery: header(req, hook.deliveryHeader) });
     return reply(res, 401, 'bad signature');
   }
-  const job = webhookJob(req.headers, raw);
+  const job = webhookJob(req.headers, raw, hook);
   if (!inbox.push(job)) {
     log({ at: 'webhook', rejected: 'queue full', delivery: job.delivery, queued: inbox.queued });
     return reply(res, 503, 'queue full');
@@ -176,7 +181,7 @@ async function acceptQueueEvent(res, event, { handleQueueEvent, flush }) {
 }
 
 async function routePost(req, res, raw, deps) {
-  if (header(req, 'x-github-event')) return acceptWebhook(req, res, raw, deps);
+  if (header(req, deps.hook.eventHeader)) return acceptWebhook(req, res, raw, deps);
   let event;
   try {
     event = JSON.parse(raw.toString('utf8'));
@@ -187,9 +192,12 @@ async function routePost(req, res, raw, deps) {
   return acceptQueueEvent(res, event, deps);
 }
 
-// Handler for http.createServer. deps: { inbox, verifySignature, handleQueueEvent, flush, log? }.
+// Handler for http.createServer. deps: { inbox, verifySignature, handleQueueEvent, flush, log?, eventHeader?,
+// deliveryHeader?, signatureHeader? } — the webhook header names from the forge provider, GitHub by default.
 export function createRequestHandler(deps) {
-  const d = { log: logJson, ...deps };
+  const pick = (k) => deps[k] || GITHUB_HOOK[k];
+  const hook = { eventHeader: pick('eventHeader'), deliveryHeader: pick('deliveryHeader'), signatureHeader: pick('signatureHeader') };
+  const d = { log: logJson, ...deps, hook };
   return (req, res) => {
     // Every entry goes to the log: it shows who called us (health probe, webhook, queue trigger).
     d.log({ at: 'req', method: req.method, url: req.url });

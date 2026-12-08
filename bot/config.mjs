@@ -6,6 +6,14 @@
 //   org        ← BOT_ORG, else GITHUB_REPOSITORY_OWNER (set in GitHub Actions)
 //   stateRepo  ← BOT_STATE_REPO, else GITHUB_REPOSITORY (the repo the workflow runs in)
 // The config always wins over the environment, so a fork that sets them in config.local.json is unaffected.
+//
+// INSTANCE values (applyInstanceEnv) are the other way round — they win over the config: a fork's config.local.json
+// describes its GitHub instance, and a Forgejo instance of the same fork differs only by its environment.
+//   review.botLogin              ← BOT_LOGIN (the bot's login; required for Forgejo — the bot recognises itself by it)
+//   review.contractSource.repo   ← BOT_CONTRACT_REPO (the review contract repo; the path comes from the config)
+//   planReview.componentsRepo    ← BOT_COMPONENTS_REPO
+//   sweep.enabled                ← BOT_SWEEP (true/false) — walk of open PRs without a review (sweep.mjs)
+//   org / stateRepo              ← BOT_ORG / BOT_STATE_REPO — only with FORGE=forgejo
 import { readFileSync, existsSync } from 'node:fs';
 import { MESSAGES } from './messages.mjs';
 
@@ -33,6 +41,29 @@ export function applyEnvFallbacks(cfg, env = process.env) {
   return out;
 }
 
+function parseFlag(v) {
+  return ({ true: true, '1': true, on: true, false: false, '0': false, off: false })[String(v ?? '').trim().toLowerCase()];
+}
+
+// Instance variable → config edit. forgejoOnly — applied only with FORGE=forgejo.
+const INSTANCE_ENV = [
+  { name: 'BOT_LOGIN', set: (c, v) => ({ ...c, review: { ...c.review, botLogin: v } }) },
+  { name: 'BOT_CONTRACT_REPO', set: (c, v) => ({ ...c, review: { ...c.review, contractSource: { ...c.review?.contractSource, repo: v } } }) },
+  { name: 'BOT_COMPONENTS_REPO', set: (c, v) => ({ ...c, planReview: { ...c.planReview, componentsRepo: v } }) },
+  { name: 'BOT_SWEEP', parse: parseFlag, set: (c, v) => ({ ...c, sweep: { ...c.sweep, enabled: v } }) },
+  { name: 'BOT_ORG', forgejoOnly: true, set: (c, v) => ({ ...c, org: v }) },
+  { name: 'BOT_STATE_REPO', forgejoOnly: true, set: (c, v) => ({ ...c, stateRepo: v }) },
+];
+
+// Pure over `env`. A GitHub instance does not set these variables, so its behaviour does not change.
+export function applyInstanceEnv(cfg, env = process.env) {
+  const forgejo = String(env.FORGE || '').trim().toLowerCase() === 'forgejo';
+  return INSTANCE_ENV.reduce((c, k) => {
+    const v = k.parse ? k.parse(env[k.name]) : env[k.name] || undefined;
+    return v === undefined || (k.forgejoOnly && !forgejo) ? c : k.set(c, v);
+  }, cfg);
+}
+
 // I/O. `basePath` / `localPath` exist for tests; by default both files sit next to this module.
 // BOT_CONFIG_LOCAL points at another local file (e.g. a mounted ConfigMap) instead of ./config.local.json;
 // BOT_CONFIG_LOCAL=none ignores the local file (the offline tests run on the template defaults, test-env.mjs).
@@ -48,7 +79,7 @@ export function loadConfig({
 } = {}) {
   const base = readJson(basePath);
   const local = localPath && existsSync(localPath) ? readJson(localPath) : null;
-  return applyEnvFallbacks(local ? deepMerge(base, local) : base, env);
+  return applyInstanceEnv(applyEnvFallbacks(local ? deepMerge(base, local) : base, env), env);
 }
 
 export const CONFIG = loadConfig();

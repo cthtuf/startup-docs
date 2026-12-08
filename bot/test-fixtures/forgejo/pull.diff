@@ -1,0 +1,33 @@
+diff --git a/README.md b/README2.md
+similarity index 100%
+rename from README.md
+rename to README2.md
+diff --git a/docs/b.md b/docs/b.md
+deleted file mode 100644
+index 8178c76..0000000
+--- a/docs/b.md
++++ /dev/null
+@@ -1 +0,0 @@
+-readme
+diff --git a/logo.png b/logo.png
+new file mode 100644
+index 0000000..6772730
+Binary files /dev/null and b/logo.png differ
+diff --git a/src/a.js b/src/a.js
+index a16f0f7..7b3a01f 100644
+--- a/src/a.js
++++ b/src/a.js
+@@ -1,4 +1,5 @@
+ line1
+ line2 changed
+-line3
++LINE3 edited
+ line4
++line5 new
+diff --git a/src/c.js b/src/c.js
+new file mode 100644
+index 0000000..25a4430
+--- /dev/null
++++ b/src/c.js
+@@ -0,0 +1 @@
++export function fooHelper() {}

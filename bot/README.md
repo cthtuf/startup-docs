@@ -6,6 +6,10 @@ reference; markers — `config.json → cardMarkers`, `docs-bot:card` by default
 `docs/ecosystem/v*` it **never rewrites — it only flags**. There is no constant polling; backfill is a manual
 `reconcile`.
 
+The forge is **GitHub** (a GitHub App, the default) or **Forgejo** (a bot user), chosen by `FORGE=github|forgejo` (unset —
+GitHub). Review, cards and prompts are shared; the differences are hidden in the `forge/` providers (see
+"Forge providers").
+
 ## Flow map (mermaid)
 
 **Webhook intake → routing by event type** (a shared entry for cards and reviews):
@@ -319,10 +323,15 @@ disagree. The review result (the `review.pull` log/span) carries `llmVerdict`, `
 ## Contents
 | file | role |
 |---|---|
-| `server.mjs` | queue worker (HTTP): parsing the YMQ trigger batch, HMAC over the exact bytes, `push` handling; `GET /`,`/health` → `ok`. |
+| `server.mjs` | queue worker (HTTP): parsing the YMQ trigger batch, HMAC over the exact bytes, `push` handling; `GET /`,`/health` → `ok`; sweep behind a flag. |
 | `reconcile.mjs` | backfill (`workflow_dispatch`, `mode=reconcile`): a card PR in every repo of the organization (except `<prefix>CARD=false`); state in `stateRepo@doc-bot/state`. |
-| `core.mjs` | GitHub API (incl. PR review helpers), LLM, marker blocks, commit+PR. |
-| `github-app.mjs` | App JWT (RS256) + installation token. Zero-dep. |
+| `core.mjs` | LLM, marker blocks, material from the clone, card sync — every forge call goes through the provider. |
+| `forge/index.mjs` | provider choice by `FORGE` (`github` by default / `forgejo`), required env check. |
+| `forge/github.mjs` | GitHub provider: REST, App JWT (RS256) + installation token, Actions variables, the review lock in the state branch. |
+| `forge/forgejo.mjs` | Forgejo provider: REST `/api/v1`, the bot user's token, `.diff` split per file, `new_position`/`old_position` review comments, the thread from `reviews/{id}/comments`, statuses instead of check-runs and commit comments, `bot/settings.json`, an in-memory lock. |
+| `forge/common.mjs` | webhook HMAC, the bot check (`type=Bot` / `[bot]` / `BOT_LOGIN`). |
+| `forge.test.mjs` / `test-fixtures/forgejo/` | offline provider tests on Forgejo fixtures; the review core with both providers on the same scenarios. |
+| `sweep.mjs` / `sweep.test.mjs` | walk of open PRs without a bot review on head (flag `sweep.enabled` / `BOT_SWEEP`); offline tests. |
 | `review.mjs` | PR review: gate `pull_request` (every commit)/`workflow_run` (CI) → LLM verdict → `POST /pulls/{n}/reviews`+check-run; the `mode` fork code/plan (see "PR review" / "PLAN review"); the "LLM unavailable" comment. |
 | `base-merge.mjs` | the "only a base merge into the approved head" decision on top of REST (reviews, commit parents, compare); tests are in `review.test.mjs`. |
 | `ingest.mjs` / `ingest.test.mjs` | webhook intake for both runtimes: a YMQ envelope or a direct webhook → the process queue (`createInbox`), graceful shutdown; offline tests. |
@@ -334,7 +343,7 @@ disagree. The review result (the `review.pull` log/span) carries `llmVerdict`, `
 | `config.mjs` / `config.test.mjs` | config loading: `config.json` + the fork's `config.local.json` (deep merge), `org`/`stateRepo` from env if unset; `brand()` and prompt placeholders; merge tests and the "no instance names in `bot/`" guard. |
 | `config.local.example.json` | an example fork file: the full set of values of one instance. The template has no `config.local.json` (see "Setting up a fork"). |
 | `test-env.mjs` | the first import in offline tests: `BOT_CONFIG_LOCAL=none`, so tests run on the template defaults, in a fork too. |
-| `repo-settings.mjs` / `repo-settings.test.mjs` | repo settings from variables (repo → organization → `config.json`), walking the App installation's repos; offline tests. |
+| `repo-settings.mjs` / `repo-settings.test.mjs` | parsing repo settings (repo → organization → `config.json`) from GitHub variables or from `bot/settings.json` (Forgejo); the loaders are in the providers; offline tests. |
 | `effective.mjs` | read-only: a table of effective settings across all repos and where each value came from (`doc-sync.yml`, `mode=effective`). |
 | `dryrun.mjs` | local preview of the card block without writing. |
 | `digest.mjs` / `digest-collect.mjs` / `digest-core.mjs` | digest of merged PRs (`digest.yml`): collection by an org-wide search → LLM slices → the archive and the queue in `doc-bot/state` (see "PR digest"). |
@@ -365,6 +374,85 @@ GITHUB_APP_ID=… GITHUB_APP_PRIVATE_KEY=… node bot/redeliver.mjs --ids=<guid>
 GitHub keeps the delivery log for 3 days. A redelivery does not cause a double review — the head-SHA dedup cuts it off.
 After an LLM failure (balance, key) — first the review command in PRs with the marker comment, then redelivery of the
 rest since the failure started (see "LLM unavailable" in "PR review").
+
+### Sweep (`sweep.mjs`) — lost events without redelivery
+
+Forgejo has no redelivery API, and the kubernetes runtime queue loses what was not started when the pod restarts. Every
+`sweep.intervalMs` (15 minutes) the sweep walks the organization's repos with review enabled and queues open PRs without a
+bot review on the current head — as a synthetic `pull_request/synchronize` event; from there the path is shared (gate,
+dedup, lock). Works with both providers: `config.json → sweep.enabled` or env `BOT_SWEEP=true`. Kubernetes runtime only.
+The cost is API requests on every pass (repos × open PRs); PRs the bot deliberately skips (a non-docs PR in a `plan` repo,
+a code review without a contract) are walked again on every pass.
+
+## Forge providers (`forge/`)
+
+A fork picks its forge with configuration (env and `config.local.json`), not by patching `bot/`. With `FORGE` unset the
+bot is the GitHub App bot, exactly as before. The core gets a provider object
+(`createForge()` in `forge/index.mjs`) and calls its methods with the same signatures `(token, full, …)`; answers come in
+GitHub's shape (`filename/status/patch`, a review's `state`, a comment's `line/side`). The provider also gives the webhook
+header names, signature verification, event normalisation, the clone URL and git auth header, `webUrl(kind, …)` for links
+to people. The plan merge gate, AC coverage and norm slice readers also go through the provider;
+`publish-map.mjs` (run in GitHub Actions) and the digest are GitHub only.
+
+| | GitHub (`FORGE=github`, default) | Forgejo (`FORGE=forgejo`) |
+|---|---|---|
+| auth | App JWT → installation token per repo; `GH_TOKEN` in Actions scripts | the bot user's static token `FORGE_TOKEN` (`Authorization: token`) |
+| webhook | `X-GitHub-Event`, `X-Hub-Signature-256` (`sha256=…`) | `X-Forgejo-Event`, `X-Forgejo-Signature` (bare hex); `synchronized` → `synchronize` |
+| PR files | `pulls/{n}/files` with `patch` | `pulls/{n}.diff` split per file (`parseUnifiedDiff`) |
+| inline comment | `line` + `side` (+ a `start_line` range) | `new_position` / `old_position`, no range — the last line |
+| prior thread | `pulls/{n}/comments` | `reviews/{id}/comments` of every review with comments |
+| check-run / commit comment | check-run / commit comment | a commit status `POST /statuses/{sha}` |
+| branch / file / PR by branch / merge | refs / `PUT contents` / `pulls?head=` / `PUT merge` | `POST /branches` / `POST` (create) and `PUT` (update) / `GET /pulls/{base}/{head}` / `POST merge {Do}` |
+| repo settings | Actions variables `<prefix>*` | `bot/settings.json` in `stateRepo` (default branch), the same names |
+| review lock | a create-only file in `doc-bot/state` | in process memory (one replica, `Recreate`) |
+| base merge without the LLM | yes (`base-merge.mjs`) | no — `compare` without merge-base and patch; always a full review |
+| push diff for the card | `compare` with patch | commits — the `compare` API, the diff — `git diff` of two SHAs from a depth-1 clone |
+| mirrors | — | events and repo walks of mirror repos are ignored |
+| redelivery | `redeliver.mjs` | none — the sweep |
+| digest | yes | no: `listMergedPulls` throws "not supported" |
+
+**The bot knows itself** by `type=Bot` / the `[bot]` suffix (GitHub) or by the `BOT_LOGIN` login (Forgejo, required): the
+loop guard (incl. the push from a card merge), the review dedup by `commit_id`, skipping the bot's PRs and the bot's
+signature in the thread rely on it. The verdict markers and `<!-- <brand.marker>:llm-unavailable -->` are the same for both.
+
+**An instance on Forgejo** (env):
+
+| variable | what | example |
+|---|---|---|
+| `FORGE` | provider | `forgejo` |
+| `FORGE_URL` | the Forgejo API from inside the cluster (and the clone) | `http://forgejo.<ns>.svc.cluster.local` |
+| `FORGE_PUBLIC_URL` | the address for links to people (optional) | `https://git.example.com` |
+| `FORGE_TOKEN` | the bot user's token (`write:repository`, `write:issue`, `read:organization`, `read:user`) | from a Secret |
+| `FORGE_WEBHOOK_SECRET` | the org webhook secret | from a Secret |
+| `BOT_LOGIN` | the bot user's login | `review-bot` |
+| `BOT_ORG` / `BOT_STATE_REPO` | organization and state repo — on Forgejo they win over the fork's `config.local.json` | `acme` / `acme/docs` |
+| `BOT_CONTRACT_REPO` | the code-review contract repo (path from `review.contractSource.path`) | `acme/dev-kit` |
+| `BOT_COMPONENTS_REPO` | the repo with `components.md` for plan review | `acme/dev-kit` |
+| `BOT_SWEEP` | sweep of open PRs (`true` for Forgejo — there is no redelivery) | `true` |
+
+`BOT_LOGIN`, `BOT_CONTRACT_REPO`, `BOT_COMPONENTS_REPO`, `BOT_SWEEP` work for a GitHub instance too, but it does not set
+them — the behaviour is unchanged. The Forgejo org webhook: type Forgejo, JSON, events Push, Pull Request (with
+Synchronized), Issue/PR Comment; the address is the bot's service in the cluster.
+
+**`bot/settings.json`** in the state repo (Forgejo) — the same names as the variables:
+
+```json
+{ "vars": { "DOCS_BOT_REVIEW": "true" },
+  "repos": { "web": { "DOCS_BOT_BRANCH": "dev" }, "docs": { "DOCS_BOT_CARD": "false", "DOCS_BOT_REVIEW_MODE": "plan" } } }
+```
+
+`vars` is the organization layer, `repos.<repo>` the repo layer. No file — the `config.json` defaults; broken JSON — the
+defaults and a warning in the log. The path is `config.json → settingsPath`.
+
+**Deploy shape on Forgejo.** The `kubernetes` runtime only (the same image, `node server.mjs`): a Deployment with **one
+replica** and strategy `Recreate` — the review lock is in memory, two pods could review one head twice — and
+`terminationGracePeriodSeconds` above the longest job. A ClusterIP Service in front of it; the Forgejo org webhook points at
+that Service from inside the cluster, so no Ingress is needed. `FORGE_TOKEN` and `FORGE_WEBHOOK_SECRET` come from a Secret,
+the rest of the env and an optional `config.local.json` (`BOT_CONFIG_LOCAL`, e.g. a mounted ConfigMap) from config.
+Set `BOT_SWEEP=true`: with no redelivery the sweep is how events lost on a restart come back. The bot user needs write
+access to the repos it reviews and carries cards to, and must be on the merge whitelist of protected branches if
+`card.autoMerge` is on. The GitHub Actions workflows (`doc-sync.yml`, `digest.yml`, `spec-map.yml`) are GitHub-side and
+are not used by a Forgejo instance; `reconcile.mjs` and `effective.mjs` run by hand with the same env.
 
 ## PR digest (`digest.yml`)
 
@@ -516,8 +604,17 @@ the span where it happened. Every `console.*` line goes to Loki with the `trace_
 | `DocsBotLlmErrors` | `warning` | 5m | A: `sum(count_over_time({service_name="docs-bot"} \|~ "LLM -> (401\|402\|403)" [15m])) or vector(0)`; C: the same for `LLM -> 5[0-9][0-9]`; condition `$A > 0 \|\| $C > 3` | the bot gets a key, balance or access refusal from the LLM gateway (one is enough: a terminal error is one line per event) or a series of `5xx` |
 | `LlmProviderOutOfBalance` | `critical` | 5m | `sum(count_over_time({service_name="<LLM gateway>"} \|~ "(?i)insufficient.?balance" [15m])) > 0` | the provider ran out of balance — all models on it go down, not only the bot |
 
-- `408` (the LiteLLM gateway timeout) and `413` are not in `DocsBotLlmErrors` — that is background noise, not an LLM refusal. The bot's
+- `408` (the LiteLLM gateway timeout) is not in `DocsBotLlmErrors` — that is background noise, not an LLM refusal. The bot's
   client timeout is written as `LLM -> timeout` and the rule does not count it either.
+- `413` (the request body is over the limit of the ingress/proxy in front of the LLM) is terminal: a retry hits it again, so the
+  PR comment comes at once, without queue delays. It should not happen at all: the request is capped by `review.maxPromptBytes`
+  (bytes of the JSON body, default 600000; above it the reuse index and then the file bodies are dropped, and if even the diff
+  does not fit — a "needs a human" comment without an LLM call), reuse-index lines are cut at 300 characters. If `413` still
+  shows up, the budget has drifted from the ingress limit (LiteLLM's `proxy-body-size`): consider adding `413` to the rule.
+- If the diff is cut by `maxDiffChars` or something was dropped from the context to fit the limit, the review body gets a note
+  listing the files not reviewed — a human looks at that part.
+- The review command gets 👀 as soon as it is accepted and always gets an answer: an "LLM unavailable" note for the same head
+  does not silence a repeated command.
 - The rule relies on the `LLM -> <code>` text: both the `LlmError` message and the
   `docs-bot: LLM unavailable …` line produce it (a terminal refusal is not retried by the queue — one line per event).
 
@@ -549,7 +646,7 @@ Only `i18n.mjs` reads it.
 - Logs and error texts are not translated: they are always in English.
 
 ## Secrets
-**Bot container** (env from the instance infra): `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`,
+**Bot container** (env from the instance infra): `FORGE` (default `github`); for GitHub — `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`; for Forgejo — the variables from "Forge providers";
 `LLM_BASE_URL` (→ LiteLLM), `LLM_MODEL`, `LLM_API_KEY`, optionally `REVIEW_LLM_MODEL`, `REVIEW_VERIFY_MODEL`,
 `PLATFORM_LOCALE`, `OTEL_*`, `BOT_CONFIG_LOCAL` (the path to `config.local.json`, if it is not in the image).
 **GitHub (the bot repo, `DOCS_BOT_HOME=true`)** for reconcile and the digest: secrets `DOCS_BOT_APP_ID`,
@@ -575,7 +672,7 @@ GH_TOKEN=… LLM_BASE_URL=… LLM_MODEL=… LLM_API_KEY=… \
 
 ## Idempotency / loops
 - The bot writes to the `doc-bot/card` branch (not the default) → its commits do not trigger processing; plus the loop guard
-  on `sender.type==='Bot'`; plus writing only when the block changed.
+  on a bot sender (`type=Bot` / `[bot]` / `BOT_LOGIN`); plus writing only when the block changed.
 - Commits are marked `[skip ci]`; reconcile is `workflow_dispatch` only (no cron).
 - A repeated delivery is safe (the same range → the same result) — this is also the insurance against queue retries
   (at-least-once): a processing failure is redelivered, after `maxReceiveCount` attempts → DLQ.

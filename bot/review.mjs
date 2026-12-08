@@ -39,14 +39,11 @@
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { withRepoClone } from './clone.mjs';
-import { installationToken } from './github-app.mjs';
 import { isSyncBranch, sameOrg } from './repo-settings.mjs';
 import { baseMergeDecision, baseMergeApproveBody } from './base-merge.mjs';
-import {
-  gh, buildDiffText, fileContent, defaultBranch, repoSizeKB, readChangedFiles, readNamedFiles, gatherReuseIndex,
-  listPullFiles, getPull, getCommit, compare, openPullsForSha, listReviews, listIssueComments, listReviewComments, createReview,
-  createCheckRun, createIssueComment, requestReviewers, claimReview, releaseReview, LlmError,
-} from './core.mjs';
+import { buildDiffText, readChangedFiles, readNamedFiles, gatherReuseIndex, LlmError } from './core.mjs';
+import { createGithubForge } from './forge/github.mjs';
+import { isBotUser } from './forge/common.mjs';
 import { span } from './telemetry.mjs';
 import { planGate, parseAcTable, acCoverage, planRefOf, scanAcTags } from './ac.mjs';
 import { loadBinding, loadNormSlice, touchedCandidates, renderNormSection, BINDING_FILE } from './norm.mjs';
@@ -98,13 +95,13 @@ export function checkContract(text, where) {
 // Load the contract for ONE review. THROWS on any failure: the queue redelivers, a persistent
 // break lands in the DLQ — never a review under empty or stale rules. `source` (repo@ref + blob sha) goes into
 // the logged result, so every verdict says which version of the rules produced it. `deps` exists for tests.
-export async function loadReviewContract({ cfg, appId, appKey, deps = {} }) {
-  const tokenFor = deps.tokenFor || ((repo) => installationToken(appId, appKey, repo));
+export async function loadReviewContract({ cfg, appId, appKey, forge = createGithubForge({ appId, appKey }), deps = {} }) {
+  const tokenFor = deps.tokenFor || forge.tokenFor;
   const src = resolveContractSource(cfg);
   const token = await tokenFor(src.repo);
-  const ref = src.ref || (await defaultBranch(token, src.repo));
+  const ref = src.ref || (await forge.defaultBranch(token, src.repo));
   const where = `${src.repo}/${src.path}@${ref}`;
-  const r = await gh(token, `/repos/${src.repo}/contents/${encodeURI(src.path)}?ref=${encodeURIComponent(ref)}`);
+  const r = await forge.getContents(token, src.repo, src.path, ref);
   const text = r?.content ? Buffer.from(r.content, 'base64').toString('utf8') : null;
   return { system: fillPrompt(checkContract(text, where)), source: `${src.repo}@${ref} blob=${r?.sha}` };
 }
@@ -124,6 +121,7 @@ export function resolveReviewCfg(cfg, repoName) {
     checkName: pick('checkName', null),        // null => no check-run (Soft model); "docs-review" => Hybrid
     minConfidence: pick('minConfidence', 80),
     maxComments: pick('maxComments', 30),
+    maxPromptBytes: pick('maxPromptBytes', DEFAULT_MAX_PROMPT_BYTES), // hard cap of the LLM request body (see «Prompt budget»)
     ownersFile: pick('ownersFile', '.github/CODEOWNERS'),
     admins: pick('admins', []),
     sync: pick('sync', false),                 // review fork-sync PRs (head `sync/upstream-*`)? default no: upstream already reviewed it
@@ -135,8 +133,7 @@ export function resolveReviewCfg(cfg, repoName) {
   };
 }
 
-const isBot = (type, login, botLogin) =>
-  type === 'Bot' || (!!login && (login.endsWith('[bot]') || (botLogin && login === botLogin)));
+const isBot = isBotUser;
 
 // Normalize a workflow_run / pull_request event into the fields the gate needs. Pure.
 export function normalizeEvent(event, payload) {
@@ -555,25 +552,25 @@ export function requirementsAttr(requirements) {
 // I/O. Lists <path>/<product>/ and <path>/all/ of review.requirements.repo via the contents API (404 = no dir),
 // reads each REQ file; `items` are the active ones, `all` every parsed file. Off by default (review.requirements.enabled). THROWS on a GitHub failure — the caller
 // turns that into {error} and reviews without requirements (unlike the contract). `deps` exists for tests.
-export async function loadRequirements({ cfg, rc, appId, appKey, deps = {} }) {
+export async function loadRequirements({ cfg, rc, appId, appKey, forge = createGithubForge({ appId, appKey }), deps = {} }) {
   const q = cfg.review?.requirements || {};
   if (!q.enabled || !q.repo) return null;
-  const tokenFor = deps.tokenFor || ((repo) => installationToken(appId, appKey, repo));
+  const tokenFor = deps.tokenFor || forge.tokenFor;
   const token = await tokenFor(q.repo);
-  const ref = q.ref || (await defaultBranch(token, q.repo));
+  const ref = q.ref || (await forge.defaultBranch(token, q.repo));
   const base = String(q.path || 'requirements').replace(/\/+$/, '');
   // allProducts (the plan merge gate without a <prefix>PRODUCT): every product directory of the mirror.
   let dirs = [...new Set([rc?.product, 'all'].filter(Boolean))];
   if (q.allProducts && !rc?.product) {
-    const top = await gh(token, `/repos/${q.repo}/contents/${encodeURI(base)}?ref=${encodeURIComponent(ref)}`);
+    const top = await forge.getContents(token, q.repo, base, ref);
     dirs = (Array.isArray(top) ? top : []).filter((e) => e.type === 'dir').map((e) => e.name);
   }
   const reqs = [];
   for (const dir of dirs) {
-    const list = await gh(token, `/repos/${q.repo}/contents/${encodeURI(`${base}/${dir}`)}?ref=${encodeURIComponent(ref)}`);
+    const list = await forge.getContents(token, q.repo, `${base}/${dir}`, ref);
     const files = (Array.isArray(list) ? list : []).filter((e) => e.type === 'file' && /^REQ-[\w-]+\.md$/i.test(e.name));
     for (const f of files) {
-      const r = parseRequirementFile(await fileContent(token, q.repo, f.path, ref), f.path);
+      const r = parseRequirementFile(await forge.fileContent(token, q.repo, f.path, ref), f.path);
       if (r) reqs.push(r);
     }
   }
@@ -754,22 +751,23 @@ export function buildPlanReviewUserMessage({ full, prNumber, baseRef, headSha, k
 // {ignored}/{skipped} object like handlePush's early returns.
 // lastAttempt — the queue will not redeliver this message again (server.mjs): a transient LLM failure then
 // ends in a PR comment instead of a silent DLQ.
-export async function handleReviewGate({ event, payload, llm, verifyLlm, cfg, appId, appKey, lastAttempt = false }) {
+// forge — a forge/*.mjs provider (server.mjs passes the one chosen by FORGE); without it — the GitHub App by appId/appKey.
+export async function handleReviewGate({ event, payload, llm, verifyLlm, cfg, appId, appKey, forge = createGithubForge({ appId, appKey }), lastAttempt = false }) {
   const gate = reviewGateDecision({ event, payload, cfg });
   if (!gate.ok) return { ignored: gate.reason };
   const { repoName, rc, n } = gate;
   const full = `${cfg.org}/${repoName}`;
   const headSha = n.headSha;
-  const token = await installationToken(appId, appKey, full);
+  const token = await forge.tokenFor(full);
 
   // Same-repo runs carry pull_requests[]; a fork run comes back empty → resolve by head SHA.
   let refs = n.prRefs.filter((r) => r.number);
-  if (!refs.length) refs = (await openPullsForSha(token, full, headSha)).map((p) => ({ number: p.number, baseRef: p.base?.ref }));
+  if (!refs.length) refs = (await forge.openPullsForSha(token, full, headSha)).map((p) => ({ number: p.number, baseRef: p.base?.ref }));
   if (!refs.length) return { skipped: 'no open PR for head sha', full, headSha };
 
   const results = [];
   for (const ref of refs) {
-    const args = { token, llm, verifyLlm, cfg, rc, full, repoName, prNumber: ref.number, headSha, appId, appKey, lastAttempt };
+    const args = { forge, token, llm, verifyLlm, cfg, rc, full, repoName, prNumber: ref.number, headSha, lastAttempt };
     results.push(await (gate.syncApprove ? syncApproveOnePull(args) : autoReviewOnePull(args)));
   }
   return { reviewed: full, headSha, results };
@@ -783,13 +781,13 @@ async function autoReviewOnePull(args) {
 
 // The early exits shared by the review and the sync-approve paths (a fresh PR read, not the event payload).
 // Returns a {skipped} result, or null when the PR is reviewable at headSha.
-async function pullSkipReason({ token, full, prNumber, headSha, rc, pr, force = false }) {
+async function pullSkipReason({ forge, token, full, prNumber, headSha, rc, pr, force = false }) {
   if (!pr || pr.state !== 'open') return { pr: prNumber, skipped: 'PR not open' };
   if (pr.draft) return { pr: prNumber, skipped: 'draft PR' };
   if (isBot(pr.user?.type, pr.user?.login, rc.botLogin)) return { pr: prNumber, skipped: 'bot-authored PR' };
   if (pr.head?.sha !== headSha) return { pr: prNumber, skipped: 'head moved since the run' };
   // A human review command (force) deliberately RE-reviews the same head → bypass the at-head dedup.
-  if (!force && alreadyReviewed(await listReviews(token, full, prNumber), headSha, rc.botLogin)) {
+  if (!force && alreadyReviewed(await forge.listReviews(token, full, prNumber), headSha, rc.botLogin)) {
     return { pr: prNumber, skipped: 'already reviewed at head' };
   }
   return null;
@@ -812,21 +810,21 @@ function syncApproveOnePull(args) {
   });
 }
 
-async function syncApproveOnePullSpanned({ token, cfg, rc, full, prNumber, headSha, appId, appKey }) {
-  const pr = await getPull(token, full, prNumber);
-  const skip = await pullSkipReason({ token, full, prNumber, headSha, rc, pr });
+async function syncApproveOnePullSpanned({ forge, token, cfg, rc, full, prNumber, headSha }) {
+  const pr = await forge.getPull(token, full, prNumber);
+  const skip = await pullSkipReason({ forge, token, full, prNumber, headSha, rc, pr });
   if (skip) return skip;
 
   const dedupKey = reviewDedupKey(full, prNumber, headSha);
-  const stateToken = await installationToken(appId, appKey, cfg.stateRepo);
-  if (!(await span('review.claim', () => claimReview(stateToken, cfg, dedupKey)))) {
+  const stateToken = await forge.tokenFor(cfg.stateRepo);
+  if (!(await span('review.claim', () => forge.claimReview(stateToken, cfg, dedupKey)))) {
     return { pr: prNumber, skipped: 'dedup claim held by a concurrent trigger' };
   }
   try {
     await span('review.post', { 'review.verdict': 'approve', 'review.comments': 0 }, async () => {
-      await createReview(token, full, prNumber, { event: 'APPROVE', body: syncApproveBody(pr.head?.ref), commitId: headSha });
+      await forge.createReview(token, full, prNumber, { event: 'APPROVE', body: syncApproveBody(pr.head?.ref), commitId: headSha });
       if (rc.checkName) {
-        await createCheckRun(token, full, {
+        await forge.createCheckRun(token, full, {
           name: rc.checkName, headSha, conclusion: 'success',
           title: `${brand().tag} review: approve (fork sync)`, summary: t('review.syncApproveSummary'),
         });
@@ -834,7 +832,7 @@ async function syncApproveOnePullSpanned({ token, cfg, rc, full, prNumber, headS
     });
     return { pr: prNumber, mode: 'sync', verdict: 'approve', comments: 0, checked: !!rc.checkName };
   } finally {
-    await span('review.release', () => releaseReview(stateToken, cfg, dedupKey));
+    await span('review.release', () => forge.releaseReview(stateToken, cfg, dedupKey));
   }
 }
 
@@ -843,7 +841,8 @@ async function syncApproveOnePullSpanned({ token, cfg, rc, full, prNumber, headS
 // review. Plan mode and the switch off → null right away; any doubt in the check → null too (fail-closed).
 async function baseMergeOnePull(args) {
   const { rc } = args;
-  if (!rc.baseMergeApprove || rc.mode === 'plan') return null;
+  // Forgejo's compare has no merge-base and no patch — the check is impossible, go straight to a full review.
+  if (!rc.baseMergeApprove || rc.mode === 'plan' || !args.forge.supports.baseMerge) return null;
   const attrs = { 'github.repo': args.full, 'github.pr': args.prNumber, 'git.sha': args.headSha };
   const check = await span('review.base_merge', attrs, async (s) => {
     // Fail-closed: a GitHub hiccup inside the check is a doubt too → the full review, not a queue retry.
@@ -859,29 +858,29 @@ async function baseMergeOnePull(args) {
   });
 }
 
-async function baseMergeCheck({ token, rc, full, prNumber, headSha }) {
-  const pr = await getPull(token, full, prNumber);
+async function baseMergeCheck({ forge, token, rc, full, prNumber, headSha }) {
+  const pr = await forge.getPull(token, full, prNumber);
   // The early exits other than the at-head dedup (that one needs the reviews, which the decision reads anyway).
-  if (await pullSkipReason({ token, full, prNumber, headSha, rc, pr, force: true })) return { ok: false, reason: 'pull not reviewable' };
-  const reviews = await listReviews(token, full, prNumber);
+  if (await pullSkipReason({ forge, token, full, prNumber, headSha, rc, pr, force: true })) return { ok: false, reason: 'pull not reviewable' };
+  const reviews = await forge.listReviews(token, full, prNumber);
   if (alreadyReviewed(reviews, headSha, rc.botLogin)) return { ok: false, reason: 'already reviewed at head' };
-  const api = { getCommit: (sha) => getCommit(token, full, sha), compare: (b, h) => compare(token, full, b, h) };
+  const api = { getCommit: (sha) => forge.getCommit(token, full, sha), compare: (b, h) => forge.compare(token, full, b, h) };
   const isBotUser = (u) => isBot(u?.type, u?.login, rc.botLogin);
   return baseMergeDecision({ reviews, isBotUser, headSha, baseRef: pr.base?.ref, api });
 }
 
 // Same atomic (repo,pr,sha) claim as the full review, so a pull_request + workflow_run pair approves once.
-async function baseMergeApprove({ token, cfg, rc, full, prNumber, headSha, appId, appKey, check }) {
+async function baseMergeApprove({ forge, token, cfg, rc, full, prNumber, headSha, check }) {
   const dedupKey = reviewDedupKey(full, prNumber, headSha);
-  const stateToken = await installationToken(appId, appKey, cfg.stateRepo);
-  if (!(await span('review.claim', () => claimReview(stateToken, cfg, dedupKey)))) {
+  const stateToken = await forge.tokenFor(cfg.stateRepo);
+  if (!(await span('review.claim', () => forge.claimReview(stateToken, cfg, dedupKey)))) {
     return { pr: prNumber, skipped: 'dedup claim held by a concurrent trigger' };
   }
   try {
     await span('review.post', { 'review.verdict': 'approve', 'review.comments': 0 }, async () => {
-      await createReview(token, full, prNumber, { event: 'APPROVE', body: baseMergeApproveBody(check.base, check.approved), commitId: headSha });
+      await forge.createReview(token, full, prNumber, { event: 'APPROVE', body: baseMergeApproveBody(check.base, check.approved), commitId: headSha });
       if (rc.checkName) {
-        await createCheckRun(token, full, {
+        await forge.createCheckRun(token, full, {
           name: rc.checkName, headSha, conclusion: 'success',
           title: `${brand().tag} review: approve (base merge)`, summary: t('review.baseMergeSummary'),
         });
@@ -889,7 +888,7 @@ async function baseMergeApprove({ token, cfg, rc, full, prNumber, headSha, appId
     });
     return { pr: prNumber, mode: 'base-merge', verdict: 'approve', comments: 0, approved: check.approved, base: check.base, checked: !!rc.checkName };
   } finally {
-    await span('review.release', () => releaseReview(stateToken, cfg, dedupKey));
+    await span('review.release', () => forge.releaseReview(stateToken, cfg, dedupKey));
   }
 }
 
@@ -932,25 +931,89 @@ export function llmFailureIsFinal(e, lastAttempt) {
 // A terminal LLM refusal, or a transient one on the queue's last attempt: one comment per (PR, head), then a
 // result instead of a throw → the message is acknowledged. Anything else is rethrown → the queue retries.
 // The log line keeps the `LLM -> <status>` text the DocsBotLlmErrors alert counts.
-async function llmUnavailable(e, { token, cfg, rc, full, prNumber, headSha, lastAttempt }) {
+async function llmUnavailable(e, { forge, token, cfg, rc, full, prNumber, headSha, lastAttempt, force = false }) {
   if (!llmFailureIsFinal(e, lastAttempt)) throw e;
   console.error(`docs-bot: LLM unavailable for ${full}#${prNumber} @ ${headSha} (${e.terminal ? 'terminal' : 'last attempt'}): ${e.message}`);
-  const comments = await listIssueComments(token, full, prNumber);
-  const noted = llmUnavailableNoted(comments, headSha, rc.botLogin);
+  const comments = await forge.listIssueComments(token, full, prNumber);
+  // The review command (force) is a human waiting for an answer → always reply, even if this head was noted
+  // already (that dedup once left a review command after a 413 without any reply for ~10 h).
+  const noted = !force && llmUnavailableNoted(comments, headSha, rc.botLogin);
   if (!noted) {
     const body = llmUnavailableBody({ reason: e.reason || e.status, headSha, command: configuredCommand(cfg) });
-    await createIssueComment(token, full, prNumber, body);
+    await forge.createIssueComment(token, full, prNumber, body);
   }
   return { pr: prNumber, outcome: 'llm_unavailable', llmStatus: e.status ?? undefined, terminal: e.terminal, commented: !noted };
 }
 
-async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNumber, headSha, appId, appKey, force = false, extraContext = '' }) {
-  const pr = await getPull(token, full, prNumber);
-  const skip = await pullSkipReason({ token, full, prNumber, headSha, rc, pr, force });
+// --- Prompt budget ---
+// The LLM request must fit the proxy in front of the LLM (ingress body limit) and the model context. Section
+// budgets (maxDiffChars, review.maxTotalBytes, reuseIndexBytes, …) normally keep it far below; this is the hard
+// backstop, in BYTES of the JSON body (Cyrillic is 2 bytes/char in UTF-8). review.maxPromptBytes → rc.maxPromptBytes.
+export const DEFAULT_MAX_PROMPT_BYTES = 600000;
+export const promptBytes = (system, user) => Buffer.byteLength(JSON.stringify([system, user]));
+
+// Over the budget → drop the optional context first (reuse index, then whole changed files); the diff, the
+// rules and the thread stay. Returns the user message and what was dropped (noted in the review body). Pure.
+export function fitReviewPrompt({ system, maxBytes, build, checkoutFiles = '', reuseIndex = '' }) {
+  const steps = [
+    { dropped: [], m: { checkoutFiles, reuseIndex } },
+    { dropped: ['reuse'], m: { checkoutFiles, reuseIndex: '' } },
+    { dropped: ['reuse', 'files'], m: { checkoutFiles: '', reuseIndex: '' } },
+  ].filter((st, i) => i === 0 || (st.dropped.includes('files') ? checkoutFiles : reuseIndex));
+  let user = '';
+  for (const st of steps) {
+    user = build(st.m);
+    if (promptBytes(system, user) <= maxBytes) return { user, dropped: st.dropped };
+  }
+  return { user, dropped: steps[steps.length - 1].dropped };
+}
+
+// Files whose patch did not fully make it into the diff text (buildDiffText cut at maxChars). Pure.
+export function diffOmittedFiles(files, maxChars) {
+  if (!Number.isFinite(maxChars)) return [];
+  const out = [];
+  let pos = 0;
+  for (const f of files || []) {
+    const part = `### ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})\n${f.patch || '(no textual patch)'}`;
+    if (pos + part.length > maxChars) out.push(f.filename);
+    pos += part.length + 2; // the '\n\n' join
+  }
+  return out;
+}
+
+// Appended to the review body when the bot saw only part of the PR: the human must look at the rest. Pure.
+export function coverageNote({ omitted = [], dropped = [], max = 20 }) {
+  const parts = [];
+  if (omitted.length) {
+    const list = omitted.slice(0, max).map((f) => `\`${f}\``).join(', ') + (omitted.length > max ? ` … (+${omitted.length - max})` : '');
+    parts.push(t('review.partialDiff', { count: omitted.length, list }));
+  }
+  if (dropped.length) parts.push(t('review.contextDropped', { what: dropped.join(', ') }));
+  return parts.length ? `\n\n${parts.join('\n\n')}` : '';
+}
+
+export const PROMPT_TOO_LARGE_MARKER = `<!-- ${brand().marker}:prompt-too-large -->`;
+export function promptTooLargeBody({ bytes, maxBytes, headSha, command = configuredCommand() }) {
+  return `${PROMPT_TOO_LARGE_MARKER}\n${headMarker(headSha)}\n` +
+    t('review.promptTooLarge', { kb: Math.round(bytes / 1024), maxKb: Math.round(maxBytes / 1024), command });
+}
+
+async function promptTooLarge({ forge, token, cfg, rc, full, prNumber, headSha, bytes, force }) {
+  console.error(`docs-bot: review prompt over budget for ${full}#${prNumber} @ ${headSha}: ${bytes} > ${rc.maxPromptBytes} bytes`);
+  const comments = force ? [] : await forge.listIssueComments(token, full, prNumber);
+  const noted = (comments || []).some((c) => isBot(c.user?.type, c.user?.login, rc.botLogin)
+    && String(c.body || '').includes(PROMPT_TOO_LARGE_MARKER) && String(c.body || '').includes(headMarker(headSha)));
+  if (!noted) await forge.createIssueComment(token, full, prNumber, promptTooLargeBody({ bytes, maxBytes: rc.maxPromptBytes, headSha, command: configuredCommand(cfg) }));
+  return { pr: prNumber, skipped: 'prompt over budget', promptBytes: bytes, commented: !noted };
+}
+
+async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, full, prNumber, headSha, force = false, extraContext = '' }) {
+  const pr = await forge.getPull(token, full, prNumber);
+  const skip = await pullSkipReason({ forge, token, full, prNumber, headSha, rc, pr, force });
   if (skip) return skip;
 
   const baseRef = pr.base?.ref;
-  const files = await listPullFiles(token, full, prNumber);
+  const files = await forge.listPullFiles(token, full, prNumber);
   const doc = docKindsOf(files, pr.head?.ref);
   // A 'plan'-mode repo (docs) reviews ONLY doc PRs (plans, ecosystem, requirements); its other PRs are left alone.
   if (rc.mode === 'plan' && !doc.kinds.length) return { pr: prNumber, skipped: 'plan-mode repo, not a docs PR' };
@@ -965,29 +1028,29 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
   // The finally releases on BOTH success and a transient throw, so the queue redelivery can re-claim and retry
   // instead of deadlocking on our own claim (a crashed run is backstopped by claimReview's staleMs takeover).
   const dedupKey = reviewDedupKey(full, prNumber, headSha);
-  const stateToken = force ? null : await installationToken(appId, appKey, cfg.stateRepo);
-  if (stateToken && !(await span('review.claim', () => claimReview(stateToken, cfg, dedupKey)))) {
+  const stateToken = force ? null : await forge.tokenFor(cfg.stateRepo);
+  if (stateToken && !(await span('review.claim', () => forge.claimReview(stateToken, cfg, dedupKey)))) {
     return { pr: prNumber, skipped: 'dedup claim held by a concurrent trigger' };
   }
   try {
     // Ground EVERY review (not only the review command) on the prior bot reviews + human discussion, so a new commit
     // does not re-raise points already answered in the thread. Best-effort: a failure → no thread, review runs.
-    const priorThread = await span('review.thread', () => gatherPriorThread({ token, full, prNumber, cfg, rc })).catch(() => '');
+    const priorThread = await span('review.thread', () => gatherPriorThread({ forge, token, full, prNumber, cfg, rc })).catch(() => '');
 
     const diffText = buildDiffText(files, cfg.maxDiffChars);
     const prDescription = prDescriptionOf(pr);
-    let system, user, contractSource = null, requirements = null, gates = null, ac = null, norm = null;
+    let system, user, contractSource = null, requirements = null, dropped = [], gates = null, ac = null, norm = null;
     await span('review.material', { 'review.mode': usePlan ? 'plan' : 'code', 'review.doc_kinds': usePlan ? doc.kinds.join(',') : undefined, 'review.files': files.length }, async (sm) => {
       if (usePlan) {
         // Ground on the PLAN + the ecosystem it must conform to + components.md (what already exists) — not code.
-        const material = await gatherPlanMaterial({ token, cfg, full, headSha, doc, appId, appKey });
-        const reviewMd = await fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
-        requirements = doc.kinds.includes('plan') ? await gatherRequirements({ cfg, rc, appId, appKey }) : null;
-        const productRequirements = doc.products.length ? await gatherProductRequirements({ token, full, baseRef, cfg, doc }) : '';
+        const material = await gatherPlanMaterial({ forge, token, cfg, full, headSha, doc });
+        const reviewMd = await forge.fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
+        requirements = doc.kinds.includes('plan') ? await gatherRequirements({ cfg, rc, forge }) : null;
+        const productRequirements = doc.products.length ? await gatherProductRequirements({ forge, token, full, baseRef, cfg, doc }) : '';
         // Plan merge gate (G): header REQs against the mirror at the base branch — merge = activation. Throws on a
-        // GitHub failure (transient → retry): the gate never passes on missing data.
+        // forge failure (transient → retry): the gate never passes on missing data.
         gates = doc.plans.length && cfg.review?.planGate !== false
-          ? await span('review.plan_gate', () => gatherPlanGate({ token, full, baseRef, headSha, cfg, rc, doc })) : null;
+          ? await span('review.plan_gate', () => gatherPlanGate({ forge, token, full, baseRef, headSha, cfg, rc, doc })) : null;
         system = PLAN_SYSTEM;
         user = buildPlanReviewUserMessage({
           full, prNumber, baseRef, headSha, kinds: doc.kinds, ...material, productRequirements, reviewMd, requirements,
@@ -995,16 +1058,16 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
         });
       } else {
         // Contract first: a broken/unreachable one fails the review before the (costly) clone.
-        const contract = await loadReviewContract({ cfg, appId, appKey });
-        const reviewMd = await fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
-        requirements = await gatherRequirements({ cfg, rc, appId, appKey });
+        const contract = await loadReviewContract({ cfg, forge });
+        const reviewMd = await forge.fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
+        requirements = await gatherRequirements({ cfg, rc, forge });
         // AC coverage: the merged plan this PR implements (`Implements plans/<slug>.md …` in the body), its rows for this repo.
-        ac = await span('review.ac', () => gatherAcPlan({ token, cfg, full, pr, appId, appKey }));
+        ac = await span('review.ac', () => gatherAcPlan({ forge, token, cfg, full, pr }));
         // Norm slice: the service's spec-binding.yaml at head → the records the diff touches, at the pinned docs SHA.
-        const binding = await gatherBinding({ token, cfg, full, headSha });
-        const { checkoutFiles, reuseIndex, acScan, normIds } = await gatherCodeMaterial({ token, cfg, full, headSha, files, scanAc: !!ac?.rows, scanNorm: !!binding?.docsSha });
+        const binding = await gatherBinding({ forge, token, cfg, full, headSha });
+        const { checkoutFiles, reuseIndex, acScan, normIds } = await gatherCodeMaterial({ forge, token, cfg, full, headSha, files, scanAc: !!ac?.rows, scanNorm: !!binding?.docsSha });
         norm = binding?.docsSha
-          ? await span('review.norm', () => gatherNorm({ cfg, binding, touched: normIds || touchedCandidates({ files }), appId, appKey }))
+          ? await span('review.norm', () => gatherNorm({ forge, cfg, binding, touched: normIds || touchedCandidates({ files }) }))
           : binding;
         if (ac?.rows) {
           ac = acScan ? { ...ac, ...acCoverage({ slug: ac.slug, rows: ac.rows, repo: full.split('/').pop(), scan: acScan }) }
@@ -1012,19 +1075,29 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
         }
         system = contract.system;
         contractSource = contract.source;
-        user = buildReviewUserMessage({
-          full, prNumber, baseRef, headSha, reviewMd, requirements, norm: renderNormSection(norm), acCheck: acSection(ac, full.split('/').pop()),
-          diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription,
+        const normText = renderNormSection(norm);
+        const acCheck = acSection(ac, full.split('/').pop());
+        const fit = fitReviewPrompt({
+          system, maxBytes: rc.maxPromptBytes, checkoutFiles, reuseIndex,
+          build: (m) => buildReviewUserMessage({ full, prNumber, baseRef, headSha, reviewMd, requirements, norm: normText, acCheck, diffText, extraContext, priorThread, prDescription, ...m }),
         });
+        user = fit.user;
+        dropped = fit.dropped;
       }
       sm.setAttributes({
-        'review.prompt_chars': system.length + user.length, 'review.contract': contractSource || undefined,
-        'review.requirements': requirementsAttr(requirements),
+        'review.prompt_chars': system.length + user.length, 'review.prompt_bytes': promptBytes(system, user),
+        'review.contract': contractSource || undefined, 'review.requirements': requirementsAttr(requirements),
+        'review.dropped': dropped.join(',') || undefined,
         'review.plan_gate': gates ? (gates.gates.some((g) => g.blocked) ? 'blocked' : gates.gates.some((g) => g.missing.length) ? 'exception' : 'pass') : undefined,
         'review.ac': ac ? (ac.error ? 'error' : ac.skipped ? 'skipped' : ac.missing.length || ac.unknown.length ? 'missing' : 'ok') : undefined,
         'review.norm': norm ? (norm.error ? 'error' : String(norm.items.length)) : undefined,
       });
     });
+
+    // Still over the budget (the diff + rules + thread alone) → no LLM call (a 413 / context overflow is certain):
+    // say so in the PR once per head (always on the review command) and ask a human, instead of failing silently.
+    const bytes = promptBytes(system, user);
+    if (bytes > rc.maxPromptBytes) return promptTooLarge({ forge, token, cfg, rc, full, prNumber, headSha, bytes, force });
 
     const raw = await span('review.llm', () => llm(system, user));
     const parsed0 = parseReviewJson(raw);
@@ -1055,13 +1128,15 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
     const parsed = applyDeterministic(judged, usePlan ? planGateFindings(gates?.gates, gates?.source) : acFindings(ac));
 
     const { verdict, event, comments, conclusion, ambiguous } = mapVerdictToGithub(parsed, rc);
-    const { body, mention } = await composeBody({ token, full, baseRef, rc, files, verdict, parsed });
+    const composed = await composeBody({ forge, token, full, baseRef, rc, files, verdict, parsed });
+    const { mention } = composed;
+    const body = composed.body + coverageNote({ omitted: diffOmittedFiles(files, cfg.maxDiffChars), dropped });
 
     await span('review.post', { 'review.verdict': verdict, 'review.comments': comments.length }, async () => {
-      await createReview(token, full, prNumber, { event, body, comments, commitId: headSha });
-      if (mention.length) await requestReviewers(token, full, prNumber, mention);
+      await forge.createReview(token, full, prNumber, { event, body, comments, commitId: headSha });
+      if (mention.length) await forge.requestReviewers(token, full, prNumber, mention);
       if (rc.checkName) {
-        await createCheckRun(token, full, {
+        await forge.createCheckRun(token, full, {
           name: rc.checkName, headSha, conclusion,
           title: `${brand().tag} ${usePlan ? 'plan-' : ''}review: ${verdict}`, summary: (parsed.summary || '').slice(0, 800),
         });
@@ -1077,17 +1152,17 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
     };
   } finally {
     // Release on success AND on a transient throw so a redelivery re-claims; a crash (no release) heals via staleMs.
-    if (stateToken) await span('review.release', () => releaseReview(stateToken, cfg, dedupKey));
+    if (stateToken) await span('review.release', () => forge.releaseReview(stateToken, cfg, dedupKey));
   }
 }
 
 // Prior bot reviews, inline review comments (the bot's findings + the replies under them) and the PR
 // conversation — fetched on EVERY review. Best-effort (an API hiccup → that part is empty, review still runs).
-async function gatherPriorThread({ token, full, prNumber, cfg, rc }) {
+async function gatherPriorThread({ forge, token, full, prNumber, cfg, rc }) {
   const [reviews, comments, inline] = await Promise.all([
-    listReviews(token, full, prNumber).catch(() => []),
-    listIssueComments(token, full, prNumber).catch(() => []),
-    listReviewComments(token, full, prNumber).catch(() => []),
+    forge.listReviews(token, full, prNumber).catch(() => []),
+    forge.listIssueComments(token, full, prNumber).catch(() => []),
+    forge.listReviewComments(token, full, prNumber).catch(() => []),
   ]);
   return formatPriorThread({
     reviews, comments, inline, botLogin: rc.botLogin,
@@ -1152,28 +1227,31 @@ export function commandGateDecision({ payload, cfg }) {
 
 // Handle a `<review.command> <context>` comment: re-review the PR at its current head, forcing past the dedup and
 // injecting the human's extra context + the prior thread. Same terminal-return / transient-throw contract.
-export async function handleReviewCommand({ payload, llm, verifyLlm, cfg, appId, appKey, lastAttempt = false }) {
+export async function handleReviewCommand({ payload, llm, verifyLlm, cfg, appId, appKey, forge = createGithubForge({ appId, appKey }), lastAttempt = false }) {
   const c = commandGateDecision({ payload, cfg });
   if (!c.ok) return { ignored: c.reason };
-  const { repoName, rc, prNumber, extraContext } = c;
+  const { repoName, rc, prNumber, extraContext, commentId } = c;
   const full = `${cfg.org}/${repoName}`;
-  const token = await installationToken(appId, appKey, full);
-  const pr = await getPull(token, full, prNumber);
+  const token = await forge.tokenFor(full);
+  // 👀 on the command at once: the human sees it was picked up before the (minutes-long) review. Best-effort;
+  // GitHub dedups the same reaction, so a queue redelivery does not stack them.
+  await forge.addCommentReaction(token, full, commentId, 'eyes').catch(() => {});
+  const pr = await forge.getPull(token, full, prNumber);
   if (!pr || pr.state !== 'open') return { skipped: 'PR not open', full, pr: prNumber };
-  const result = await reviewOnePull({ token, llm, verifyLlm, cfg, rc, full, prNumber, headSha: pr.head?.sha, appId, appKey, force: true, extraContext, lastAttempt });
+  const result = await reviewOnePull({ forge, token, llm, verifyLlm, cfg, rc, full, prNumber, headSha: pr.head?.sha, force: true, extraContext, lastAttempt });
   return { commanded: full, pr: prNumber, result };
 }
 
 // Code-review material from ONE clone at head: whole changed-file bodies + the reuse index (identifiers the
 // PR introduces that already exist elsewhere). Budgets prefer review.* over the card path's clone.* so raising
 // review context does not bloat card generation. Reuses the card path's repo-size pre-flight guard.
-async function gatherCodeMaterial({ token, cfg, full, headSha, files, scanAc = false, scanNorm = false }) {
+async function gatherCodeMaterial({ forge, token, cfg, full, headSha, files, scanAc = false, scanNorm = false }) {
   const maxRepoKB = cfg.clone?.maxRepoKB ?? Infinity;
-  const enabled = cfg.clone?.enabled !== false && (!Number.isFinite(maxRepoKB) || (await repoSizeKB(token, full)) <= maxRepoKB);
+  const enabled = cfg.clone?.enabled !== false && (!Number.isFinite(maxRepoKB) || (await forge.repoSizeKB(token, full)) <= maxRepoKB);
   if (!enabled) return { checkoutFiles: '', reuseIndex: '', acScan: null, normIds: null };
   const maxFileBytes = cfg.review?.maxFileBytes ?? cfg.clone?.maxFileBytes ?? 20000;
   const maxTotalBytes = cfg.review?.maxTotalBytes ?? cfg.clone?.maxTotalBytes ?? 300000;
-  return withRepoClone({ token, full, ref: headSha }, (dir) => ({
+  return withRepoClone({ forge, token, full, ref: headSha }, (dir) => ({
     checkoutFiles: readChangedFiles(dir, files, { maxFileBytes, maxTotalBytes }),
     reuseIndex: cfg.review?.reuseGrep === false ? '' : gatherReuseIndex(dir, files, { maxTotalBytes: cfg.review?.reuseIndexBytes ?? 40000 }),
     acScan: scanAc ? scanAcTags(dir) : null, // the whole head checkout, not only the diff
@@ -1191,11 +1269,11 @@ function readCheckoutText(dir, path) {
 
 // The service binding at the PR head (norm.mjs). Off (review.norm.enabled false) or none → null; a broken one or a
 // GitHub failure → {error}: the review runs without the norm slice, and says so.
-async function gatherBinding({ token, cfg, full, headSha }) {
+async function gatherBinding({ forge, token, cfg, full, headSha }) {
   const q = cfg.review?.norm || {};
   if (q.enabled === false) return null;
   try {
-    return await loadBinding({ token, full, headSha, bindingFile: q.bindingFile || BINDING_FILE });
+    return await loadBinding({ token, full, headSha, bindingFile: q.bindingFile || BINDING_FILE, read: forge.fileContent });
   } catch (e) {
     console.warn(`docs-bot: norm binding unreadable for ${full} — reviewing without the norm slice: ${e.message}`);
     return { error: e.message };
@@ -1203,10 +1281,10 @@ async function gatherBinding({ token, cfg, full, headSha }) {
 }
 
 // The touched records at the pinned docs SHA. Best-effort like the requirements: a failure → {error}.
-async function gatherNorm({ cfg, binding, touched, appId, appKey }) {
+async function gatherNorm({ forge, cfg, binding, touched }) {
   try {
-    const docsToken = await installationToken(appId, appKey, binding.docsRepo);
-    return await loadNormSlice({ docsToken, binding, touched, maxBytes: cfg.review?.norm?.maxBytes ?? 16000 });
+    const docsToken = await forge.tokenFor(binding.docsRepo);
+    return await loadNormSlice({ docsToken, binding, touched, maxBytes: cfg.review?.norm?.maxBytes ?? 16000, read: forge.fileContent });
   } catch (e) {
     console.warn(`docs-bot: norm records unavailable from ${binding.docsRepo}@${binding.docsSha} — reviewing without them: ${e.message}`);
     return { error: e.message };
@@ -1216,16 +1294,16 @@ async function gatherNorm({ cfg, binding, touched, appId, appKey }) {
 // The plan a code PR implements → its acceptance-criteria rows. The plan is read from the plan repo's default
 // branch (the merged plan). Best-effort like the requirements: a failure → {error}, the review runs without the
 // check; no plan link in the body → null (not every PR has a plan).
-async function gatherAcPlan({ token, cfg, full, pr, appId, appKey }) {
+async function gatherAcPlan({ forge, token, cfg, full, pr }) {
   const q = cfg.review?.acCoverage || {};
   if (q.enabled === false) return null;
   const ref = planRefOf(pr?.body, { fallbackRepo: q.plansRepo || cfg.review?.requirements?.repo || null });
   if (!ref) return null;
   if (!sameOrg(ref.repo.split('/')[0], cfg.org)) return { slug: ref.slug, skipped: `plan repo ${ref.repo} is outside the organization` };
   try {
-    const tok = ref.repo === full ? token : await installationToken(appId, appKey, ref.repo);
-    const branch = await defaultBranch(tok, ref.repo);
-    const text = await fileContent(tok, ref.repo, `plans/${ref.slug}.md`, branch);
+    const tok = ref.repo === full ? token : await forge.tokenFor(ref.repo);
+    const branch = await forge.defaultBranch(tok, ref.repo);
+    const text = await forge.fileContent(tok, ref.repo, `plans/${ref.slug}.md`, branch);
     if (!text) return { slug: ref.slug, skipped: `plans/${ref.slug}.md is not on ${ref.repo}@${branch} (plan not merged?)` };
     const table = parseAcTable(text);
     if (!table.found) return { slug: ref.slug, skipped: 'the plan has no acceptance-criteria table in section 10' };
@@ -1239,16 +1317,16 @@ async function gatherAcPlan({ token, cfg, full, pr, appId, appKey }) {
 // Plan merge gate (G) for every plan file of a plan PR: the header REQs against the mirror of THIS docs repo at
 // the PR's base (= the default branch: merge is activation). Reuses loadRequirements; every product directory
 // when the repo has no <prefix>PRODUCT. THROWS on a GitHub failure — the queue retries.
-async function gatherPlanGate({ token, full, baseRef, headSha, cfg, rc, doc }) {
+async function gatherPlanGate({ forge, token, full, baseRef, headSha, cfg, rc, doc }) {
   const q = cfg.review?.requirements || {};
   const base = String(q.path || 'requirements').replace(/\/+$/, '');
   const mirror = await loadRequirements({
     cfg: { review: { requirements: { ...q, enabled: true, repo: full, ref: baseRef, path: base, allProducts: true } } },
-    rc: { product: rc.product }, deps: { tokenFor: async () => token },
+    rc: { product: rc.product }, forge, deps: { tokenFor: async () => token },
   });
   const gates = [];
   for (const path of doc.plans) {
-    const text = await fileContent(token, full, path, headSha);
+    const text = await forge.fileContent(token, full, path, headSha);
     if (text) gates.push(planGate({ path, text, reqs: mirror.all }));
   }
   return { gates, source: mirror.source };
@@ -1258,16 +1336,16 @@ async function gatherPlanGate({ token, full, baseRef, headSha, cfg, rc, doc }) {
 // they cite (+ a core set; for an ecosystem edit — the version folder's README/CHANGELOG), and, for an ecosystem or
 // requirement change, an index of the repo's plans. components.md (the "what already exists" map) lives in
 // planReview.componentsRepo → fetched best-effort, so a missing components.md degrades to "no components map".
-async function gatherPlanMaterial({ token, cfg, full, headSha, doc, appId, appKey }) {
+async function gatherPlanMaterial({ forge, token, cfg, full, headSha, doc }) {
   const p = cfg.planReview || {};
   const coreDocs = p.coreDocs || ['ecosystem/README.md'];
   const budget = { maxFileBytes: p.maxFileBytes ?? 32000, maxTotalBytes: p.maxTotalBytes ?? 400000 };
 
   let out = { planText: '', ecoText: '', changedEcoText: '', reqText: '', plansIndex: '' };
   const maxRepoKB = cfg.clone?.maxRepoKB ?? Infinity;
-  const cloneOk = cfg.clone?.enabled !== false && (!Number.isFinite(maxRepoKB) || (await repoSizeKB(token, full)) <= maxRepoKB);
+  const cloneOk = cfg.clone?.enabled !== false && (!Number.isFinite(maxRepoKB) || (await forge.repoSizeKB(token, full)) <= maxRepoKB);
   if (cloneOk) {
-    out = await withRepoClone({ token, full, ref: headSha }, (dir) => {
+    out = await withRepoClone({ forge, token, full, ref: headSha }, (dir) => {
       const planText = readNamedFiles(dir, doc.plans, budget);
       const changedEcoText = readNamedFiles(dir, doc.ecosystem, budget);
       const reqText = readNamedFiles(dir, doc.requirements, budget);
@@ -1290,9 +1368,9 @@ async function gatherPlanMaterial({ token, cfg, full, headSha, doc, appId, appKe
   const compCap = p.maxComponentsBytes ?? 60000;
   if (compRepo) {
     try {
-      const t = await installationToken(appId, appKey, compRepo);
-      const ref = await defaultBranch(t, compRepo);
-      const c = await fileContent(t, compRepo, compPath, ref);
+      const t = await forge.tokenFor(compRepo);
+      const ref = await forge.defaultBranch(t, compRepo);
+      const c = await forge.fileContent(t, compRepo, compPath, ref);
       components = c && c.length > compCap ? `${c.slice(0, compCap)}\n...[truncated]...` : c;
     } catch { components = null; }
   }
@@ -1303,7 +1381,7 @@ async function gatherPlanMaterial({ token, cfg, full, headSha, doc, appId, appKe
 // base (the PR's own requirements/ is the source of truth for itself) — so the review catches a conflict or a
 // duplicate. Independent of review.requirements.enabled, which only feeds requirements into plan/code reviews.
 // Best-effort: a failure → empty, the review still runs on the changed files + ecosystem.
-async function gatherProductRequirements({ token, full, baseRef, cfg, doc }) {
+async function gatherProductRequirements({ forge, token, full, baseRef, cfg, doc }) {
   try {
     const q = cfg.review?.requirements || {};
     const base = String(q.path || 'requirements').replace(/\/+$/, '');
@@ -1311,7 +1389,7 @@ async function gatherProductRequirements({ token, full, baseRef, cfg, doc }) {
     for (const product of doc.products) {
       const res = await loadRequirements({
         cfg: { review: { requirements: { ...q, enabled: true, repo: full, ref: baseRef, path: base } } },
-        rc: { product }, deps: { tokenFor: async () => token },
+        rc: { product }, forge, deps: { tokenFor: async () => token },
       });
       const items = (res?.items || []).filter((r) => !doc.requirements.some((f) => f.toUpperCase().endsWith(`/${r.id}.MD`.toUpperCase())));
       for (const r of items) parts.push(`### ${r.id} — ${r.title}${r.domain ? ` (${r.domain})` : ''} [${product}]\n${r.body}`);
@@ -1327,10 +1405,10 @@ async function gatherProductRequirements({ token, full, baseRef, cfg, doc }) {
 
 // For a `comment` verdict, build the summary + @mentions of the touched paths' owners (base CODEOWNERS +
 // config admins). Returns {body, mention}; the caller requests those reviewers.
-async function composeBody({ token, full, baseRef, rc, files, verdict, parsed }) {
+async function composeBody({ forge, token, full, baseRef, rc, files, verdict, parsed }) {
   const body = parsed.summary || '';
   if (verdict !== 'comment') return { body, mention: [] };
-  const ownersText = await fileContent(token, full, rc.ownersFile, baseRef);
+  const ownersText = await forge.fileContent(token, full, rc.ownersFile, baseRef);
   const mention = [...new Set([...ownersForPaths(ownersText, files.map((f) => f.filename)), ...rc.admins])];
   if (!mention.length) return { body, mention };
   const why = parsed.needs_human_reason ? `: ${parsed.needs_human_reason}` : '';

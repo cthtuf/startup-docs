@@ -28,6 +28,7 @@
   "specMap": { "autoMerge": true },
   "vars": { "prefix": "DOCS_BOT_", "fallbackPrefixes": [] },
   "ingest": { "concurrency": 6, "maxQueued": 200, "retryDelaysMs": [60000, 300000], "maxReceiveCount": 5 },
+  "sweep": { "enabled": false, "intervalMs": 900000 },
   "clone": { "enabled": true, "maxRepoKB": 500000, "maxFileBytes": 12000, "maxTotalBytes": 120000 },
   "review": {
     "enabled": true,
@@ -49,6 +50,7 @@
     "baseMergeApprove": true,
     "reuseGrep": true,
     "reuseIndexBytes": 20000,
+    "maxPromptBytes": 600000,
     "verify": true,
     "verifyHuman": true,
     "command": "/docs-review",
@@ -97,6 +99,7 @@
     }
   },
   "stateRepo": null,
+  "settingsPath": "bot/settings.json",
   "stateBranch": "doc-bot/state",
   "statePath": "bot/.doc-sync-state.json"
 }

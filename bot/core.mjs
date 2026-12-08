@@ -1,7 +1,8 @@
 // Shared doc-bot logic. New model: the per-repo CARD lives in the code repo itself — a delimited
 // block in its README (full card) + a compact block in its CLAUDE.md (auto-loaded context). The bot
 // regenerates both from code and opens a doc-bot/card PR IN THAT repo. ecosystem/v* is human-owned:
-// the bot only FLAGS it. Zero deps (node:fs for prompt/template, global fetch/Buffer).
+// the bot only FLAGS it. Zero deps (node:fs for prompt/template, global fetch/Buffer). Every forge call (GitHub or
+// Forgejo) goes through the provider object (forge/*.mjs) the caller passes in.
 
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
@@ -9,48 +10,8 @@ import { spawnSync } from 'node:child_process';
 import { withRepoClone } from './clone.mjs';
 import { span } from './telemetry.mjs';
 import { t, fillPrompt, outputLanguageName, cardTemplateFile } from './i18n.mjs';
-import { brand } from './config.mjs';
 
-const USER_AGENT = brand().userAgent;
-
-const API = 'https://api.github.com';
 const ZERO_SHA = '0000000000000000000000000000000000000000';
-
-export async function gh(token, path, init = {}) {
-  const r = await fetch(`${API}${path}`, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': USER_AGENT,
-      ...(init.headers || {}),
-    },
-  });
-  if (r.status === 404) return null;
-  if (!r.ok) throw new Error(`GH ${path} -> ${r.status} ${await r.text()}`);
-  if (r.status === 204) return {};
-  return r.json();
-}
-
-export async function defaultBranch(token, full) {
-  const meta = await gh(token, `/repos/${full}`);
-  return meta.default_branch;
-}
-
-export async function latestSha(token, full, branch) {
-  const c = await gh(token, `/repos/${full}/commits/${encodeURIComponent(branch)}`);
-  return c.sha;
-}
-export async function compare(token, full, base, head) {
-  return gh(token, `/repos/${full}/compare/${base}...${head}`);
-}
-// Git size of the repo in KB (history-inclusive — a conservative over-estimate of the depth-1 footprint).
-// Used as a pre-flight guard so a pathologically large repo is never cloned into the tiny container.
-export async function repoSizeKB(token, full) {
-  const m = await gh(token, `/repos/${full}`);
-  return m?.size ?? 0;
-}
 
 function truncate(s, n) {
   return s.length > n ? s.slice(0, n) + `\n...[truncated at ${n} chars]...` : s;
@@ -69,22 +30,15 @@ const SIGNAL_FILES = [
   'openapi.yaml', 'openapi.json', 'prisma/schema.prisma',
   '.env.example', 'chart/values.yaml',
 ];
-export async function fileContent(token, full, path, ref) {
-  const r = await gh(token, `/repos/${full}/contents/${encodeURI(path)}?ref=${encodeURIComponent(ref)}`);
-  return r && r.content ? Buffer.from(r.content, 'base64').toString('utf8') : null;
-}
-export async function gatherBaseline(token, full, branch, maxChars) {
-  const rd = await gh(token, `/repos/${full}/readme?ref=${encodeURIComponent(branch)}`);
-  const readme = rd && rd.content ? Buffer.from(rd.content, 'base64').toString('utf8') : '';
-  const br = await gh(token, `/repos/${full}/branches/${encodeURIComponent(branch)}`);
-  const treeSha = br?.commit?.commit?.tree?.sha;
-  const tr = treeSha ? await gh(token, `/repos/${full}/git/trees/${treeSha}?recursive=1`) : null;
-  const paths = (tr?.tree || []).filter((t) => t.type === 'blob').map((t) => t.path);
+// Baseline material through the forge API (cloning off or the repo too big): README + tree + signal files.
+export async function gatherBaseline(forge, token, full, branch, maxChars) {
+  const readme = await forge.readme(token, full, branch);
+  const paths = await forge.treePaths(token, full, branch);
   const present = new Set(paths);
   const files = [];
   for (const p of SIGNAL_FILES) {
     if (!present.has(p)) continue;
-    const c = await fileContent(token, full, p, branch);
+    const c = await forge.fileContent(token, full, p, branch);
     if (c) files.push(`### ${p}\n${c.slice(0, 8000)}`);
   }
   const material =
@@ -212,19 +166,24 @@ export function extractIntroducedIdentifiers(files) {
 
 // git grep each name across the clone's tracked files, EXCLUDING the changed files — a hit means the thing
 // likely already exists elsewhere. Bounded by name count / hits-per-name / total bytes. Pure-ish (spawns git).
-export function grepRepo(dir, names, { changedPaths = [], maxNames = 40, maxHitsPer = 5, maxTotalBytes = 40000 } = {}) {
+// Hit lines are cut at maxLineChars and the total is a hard cap: one hit in a single-line file (a minified
+// bundle, a 1.2 MB OpenAPI JSON) once made the reuse index ~1.2 MB and the LLM request 1.5 MB → ingress 413.
+export function grepRepo(dir, names, { changedPaths = [], maxNames = 40, maxHitsPer = 5, maxTotalBytes = 40000, maxLineChars = 300 } = {}) {
   const changed = new Set(changedPaths);
   const out = [];
   let total = 0;
   for (const name of (names || []).slice(0, maxNames)) {
     if (total >= maxTotalBytes) break;
-    const r = spawnSync('git', ['-C', dir, 'grep', '-nFw', '--', name], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+    // -I: skip binaries; maxBuffer is generous because the output is cut below, not by spawnSync.
+    const r = spawnSync('git', ['-C', dir, 'grep', '-InFw', '--', name], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (r.status !== 0 || !r.stdout) continue; // git grep exit 1 = no match (not an error)
     const hits = r.stdout.split('\n').filter(Boolean)
       .filter((line) => { const p = line.split(':', 1)[0]; return p && !changed.has(p); })
-      .slice(0, maxHitsPer);
+      .slice(0, maxHitsPer)
+      .map((h) => (h.length > maxLineChars ? `${h.slice(0, maxLineChars)}…` : h));
     if (!hits.length) continue;
-    const block = `• "${name}" — already present elsewhere:\n${hits.map((h) => `    ${h}`).join('\n')}`;
+    let block = `• "${name}" — already present elsewhere:\n${hits.map((h) => `    ${h}`).join('\n')}`;
+    if (total + block.length > maxTotalBytes) block = `${block.slice(0, Math.max(0, maxTotalBytes - total))}\n...[reuse index truncated]...`;
     total += block.length;
     out.push(block);
   }
@@ -300,7 +259,8 @@ export class LlmError extends Error {
   }
 }
 
-const TERMINAL_LLM_STATUS = new Set([401, 402, 403]);
+// 413 — the request body exceeds the proxy/ingress limit in front of the LLM: the same request hits it again, a retry is useless.
+const TERMINAL_LLM_STATUS = new Set([401, 402, 403, 413]);
 export const isTerminalLlmStatus = (status) => TERMINAL_LLM_STATUS.has(status);
 
 // "402 Insufficient Balance" from a LiteLLM answer like
@@ -312,6 +272,9 @@ export function llmErrorReason(status, text) {
     const j = JSON.parse(msg);
     msg = j?.error?.message ?? j?.message ?? j?.detail ?? msg;
   } catch { /* not JSON — take it as is */ }
+  // A proxy's HTML error page (nginx: «<html><head><title>413 Request Entity Too Large</title>…») → its <title>.
+  const title = /<title>([^<]*)<\/title>/i.exec(String(msg));
+  if (title) msg = title[1].replace(new RegExp(`^${status}\\s*`), '');
   msg = String(msg).split('\n')[0];
   msg = msg.replace(/\.?\s*Received Model Group.*$/i, '');
   while (/^[\w.]*(Error|Exception)\s*[:-]\s*/.test(msg)) msg = msg.replace(/^[\w.]*(Error|Exception)\s*[:-]\s*/, '');
@@ -430,246 +393,14 @@ export function upsertBlock(text, start, end, block) {
   return `${wrapped}\n\n${text}`;
 }
 
-// --- Contents API + PR (target = the CODE repo) ---
-export async function ensureBranch(token, repo, branch, baseBranch) {
-  const ref = await gh(token, `/repos/${repo}/git/ref/heads/${encodeURIComponent(branch)}`);
-  if (ref) return;
-  const baseRef = await gh(token, `/repos/${repo}/git/ref/heads/${encodeURIComponent(baseBranch)}`);
-  await gh(token, `/repos/${repo}/git/refs`, {
-    method: 'POST',
-    body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: baseRef.object.sha }),
-  });
-}
-export async function putFile(token, repo, branch, path, contentStr, message) {
-  const apiPath = `/repos/${repo}/contents/${encodeURI(path)}`;
-  const refQuery = `?ref=${encodeURIComponent(branch)}`;
-  const send = (sha) => {
-    const body = { message, branch, content: Buffer.from(contentStr).toString('base64') };
-    if (sha) body.sha = sha;
-    return gh(token, apiPath, { method: 'PUT', body: JSON.stringify(body) });
-  };
-  const existing = await gh(token, `${apiPath}${refQuery}`);
-  try {
-    await send(existing && existing.sha);
-  } catch (e) {
-    // Read-after-create race: a freshly created branch isn't yet visible to the contents
-    // read, so the GET above 404'd (→ null → no sha), but the file DOES exist on the branch
-    // → GitHub answers the PUT with 422 "sha wasn't supplied". The write path is consistent,
-    // so re-fetch the sha and retry once.
-    if (!/->\s*422\b/.test(e.message) || !/sha/i.test(e.message)) throw e;
-    const fresh = await gh(token, `${apiPath}${refQuery}`);
-    if (!fresh || !fresh.sha) throw e;
-    await send(fresh.sha);
-  }
-}
-
-const REVIEW_CLAIM_DIR = 'bot/.review-claims';
-const reviewClaimPath = (dedupKey) => `${REVIEW_CLAIM_DIR}/${dedupKey.replace(/[^A-Za-z0-9._-]/g, '_')}.json`;
-
-// Atomic review-dedup claim on the state branch (git contents CAS). alreadyReviewed is a check-then-act read
-// of GitHub's eventually-consistent review list ~100s BEFORE a review posts (the LLM call sits between), so
-// two triggers for ONE head SHA (pull_request + workflow_run) each pass the read and BOTH post — the
-// double-review bug. claimReview takes (repo,pr,sha) FIRST: a create-only contents PUT (no sha) answers 201
-// for the single winner and 422 for any later contender. A crashed review leaves a stale claim; one older
-// than staleMs is taken over (conditional PUT on its blob sha) so the SHA can still be reviewed. staleMs
-// defaults above the container execution_timeout (600s) so an ACTIVE review is never stolen mid-flight.
-// Returns true = proceed, false = another trigger owns this SHA (skip). nowMs is injectable for tests.
-export async function claimReview(token, cfg, dedupKey, { staleMs = 900000, nowMs } = {}) {
-  const apiPath = `/repos/${cfg.stateRepo}/contents/${encodeURI(reviewClaimPath(dedupKey))}`;
-  const now = nowMs ?? Date.now();
-  const body = (sha) => JSON.stringify({
-    message: `chore(doc-bot): claim review ${dedupKey} [skip ci]`,
-    branch: cfg.stateBranch,
-    content: Buffer.from(JSON.stringify({ key: dedupKey, ts: now })).toString('base64'),
-    ...(sha ? { sha } : {}),
-  });
-  const put = (payload) => fetch(`${API}${apiPath}`, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': USER_AGENT,
-      'Content-Type': 'application/json',
-    },
-    body: payload,
-  });
-  const created = await put(body()); // create-only: no sha → 201 if the file is new, 422 if it already exists
-  if (created.status === 201) return true;
-  if (created.status !== 422) throw new Error(`claimReview ${dedupKey} -> ${created.status} ${await created.text()}`);
-  // 422: a claim already exists. Take it over ONLY if stale (a prior run crashed after claiming, before posting).
-  const existing = await gh(token, `${apiPath}?ref=${encodeURIComponent(cfg.stateBranch)}`);
-  if (!existing?.sha) return false; // vanished between PUT and GET → treat as actively held (safe: skip)
-  let ts = 0;
-  try {
-    ts = JSON.parse(Buffer.from(existing.content || '', 'base64').toString('utf8')).ts || 0;
-  } catch {
-    /* unreadable claim → ts=0 → treated as stale below */
-  }
-  if (now - ts < staleMs) return false; // fresh claim → another instance is actively reviewing this SHA
-  const taken = await put(body(existing.sha)); // stale → overwrite (CAS on the current blob sha)
-  if (taken.status === 200 || taken.status === 201) return true;
-  if (taken.status === 409 || taken.status === 422) return false; // lost the takeover race to another instance
-  throw new Error(`claimReview takeover ${dedupKey} -> ${taken.status} ${await taken.text()}`);
-}
-
-// Best-effort release of a review claim after the review posts, so the claims dir stays near-empty. A failed
-// release is ignored — claimReview's stale-takeover backstops an orphaned claim.
-export async function releaseReview(token, cfg, dedupKey) {
-  const apiPath = `/repos/${cfg.stateRepo}/contents/${encodeURI(reviewClaimPath(dedupKey))}`;
-  try {
-    const existing = await gh(token, `${apiPath}?ref=${encodeURIComponent(cfg.stateBranch)}`);
-    if (existing?.sha) {
-      await gh(token, apiPath, {
-        method: 'DELETE',
-        body: JSON.stringify({ message: `chore(doc-bot): release review claim ${dedupKey} [skip ci]`, branch: cfg.stateBranch, sha: existing.sha }),
-      });
-    }
-  } catch {
-    /* best-effort: a stale claim is reclaimed by claimReview's staleMs takeover */
-  }
-}
-
-export async function ensurePR(token, repo, head, base, title, body) {
-  const owner = repo.split('/')[0];
-  const open = await gh(token, `/repos/${repo}/pulls?head=${owner}:${encodeURIComponent(head)}&base=${base}&state=open`);
-  if (open && open.length) {
-    await gh(token, `/repos/${repo}/pulls/${open[0].number}`, { method: 'PATCH', body: JSON.stringify({ body }) });
-    return { number: open[0].number, url: open[0].html_url };
-  }
-  const pr = await gh(token, `/repos/${repo}/pulls`, { method: 'POST', body: JSON.stringify({ title, head, base, body }) });
-  return { number: pr.number, url: pr.html_url };
-}
-// Card PRs only touch the managed README/CLAUDE.md blocks and nobody reads them — merge right away.
-// Needs the App in the bypass list of the org ruleset (required review); without it GitHub answers
-// 405 and the PR simply stays open for a human, as before. The branch is deleted after the merge so
-// the next sync starts from fresh base and never conflicts with a stale doc-bot/card.
-export async function mergeCardPR(token, repo, prNumber, branch, method = 'merge') {
-  try {
-    await gh(token, `/repos/${repo}/pulls/${prNumber}/merge`, { method: 'PUT', body: JSON.stringify({ merge_method: method }) });
-  } catch (e) {
-    console.warn(`mergeCardPR(${repo}#${prNumber}) skipped: ${e.message}`);
-    return false;
-  }
-  try {
-    await gh(token, `/repos/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, { method: 'DELETE' });
-  } catch (e) {
-    console.warn(`mergeCardPR: branch ${branch} not deleted: ${e.message}`);
-  }
-  return true;
-}
-export async function requestReviewer(token, repo, prNumber, login) {
-  if (!login || login.endsWith('[bot]')) return false;
-  try {
-    await gh(token, `/repos/${repo}/pulls/${prNumber}/requested_reviewers`, {
-      method: 'POST',
-      body: JSON.stringify({ reviewers: [login] }),
-    });
-    return true;
-  } catch (e) {
-    console.warn(`requestReviewer(${login}) skipped: ${e.message}`);
-    return false;
-  }
-}
-export async function commitComment(token, full, sha, body) {
-  try {
-    await gh(token, `/repos/${full}/commits/${sha}/comments`, { method: 'POST', body: JSON.stringify({ body }) });
-    return true;
-  } catch (e) {
-    console.warn(`commitComment skipped: ${e.message}`);
-    return false;
-  }
-}
-
-// --- Pull-request review helpers (used by the review path — review.mjs) ---
-// A PR's changed files (paginated; capped so a huge PR can't blow memory/time in the tiny container).
-export async function listPullFiles(token, full, prNumber, maxPages = 10) {
-  const files = [];
-  for (let page = 1; page <= maxPages; page++) {
-    const batch = await gh(token, `/repos/${full}/pulls/${prNumber}/files?per_page=100&page=${page}`);
-    if (!batch || !batch.length) break;
-    files.push(...batch);
-    if (batch.length < 100) break;
-  }
-  return files;
-}
-export async function getPull(token, full, prNumber) {
-  return gh(token, `/repos/${full}/pulls/${prNumber}`);
-}
-// The commit itself without the diff (git data API): only the parents are needed — for the "base merge only" check.
-// GET /commits/{sha} would also pull the merge's files, and a merge of a fresh base can have hundreds of them.
-export async function getCommit(token, full, sha) {
-  return gh(token, `/repos/${full}/git/commits/${encodeURIComponent(sha)}`);
-}
-// A comment in the PR conversation (issue comment) — "review not done, LLM unavailable".
-export async function createIssueComment(token, full, prNumber, body) {
-  return gh(token, `/repos/${full}/issues/${prNumber}/comments`, { method: 'POST', body: JSON.stringify({ body }) });
-}
-// Open PRs whose head is `sha` — the fork fallback when a run payload's pull_requests[] comes back empty.
-export async function openPullsForSha(token, full, sha) {
-  const pulls = await gh(token, `/repos/${full}/commits/${encodeURIComponent(sha)}/pulls`);
-  return (pulls || []).filter((p) => p.state === 'open');
-}
-export async function listReviews(token, full, prNumber) {
-  return (await gh(token, `/repos/${full}/pulls/${prNumber}/reviews?per_page=100`)) || [];
-}
-// Top-level PR conversation comments (issue comments) — for the prior-review/thread grounding of every review.
-export async function listIssueComments(token, full, prNumber) {
-  return (await gh(token, `/repos/${full}/issues/${prNumber}/comments?per_page=100`)) || [];
-}
-// Inline review comments (the bot's findings + the humans' replies under them) — same thread grounding.
-export async function listReviewComments(token, full, prNumber) {
-  return (await gh(token, `/repos/${full}/pulls/${prNumber}/comments?per_page=100`)) || [];
-}
-// Submit a PR review in ONE call (event + summary + inline comments). If an inline anchor is rejected
-// (a line not in the diff → 422), re-post the verdict + summary WITHOUT inline comments, so one bad
-// anchor can't drop the whole review.
-export async function createReview(token, full, prNumber, { event, body, comments, commitId }) {
-  const payload = { event, body: body || '' };
-  if (commitId) payload.commit_id = commitId;
-  if (comments && comments.length) payload.comments = comments;
-  try {
-    return await gh(token, `/repos/${full}/pulls/${prNumber}/reviews`, { method: 'POST', body: JSON.stringify(payload) });
-  } catch (e) {
-    if (!payload.comments || !/->\s*422\b|line|position|diff/i.test(e.message)) throw e;
-    delete payload.comments;
-    return gh(token, `/repos/${full}/pulls/${prNumber}/reviews`, { method: 'POST', body: JSON.stringify(payload) });
-  }
-}
-// Report the review verdict as a check-run (the Hybrid required-check, e.g. `docs-review`). Needs the
-// App's Checks:write; NON-FATAL if it's missing (dark launch), so the review itself still posts.
-export async function createCheckRun(token, full, { name, headSha, conclusion, title, summary }) {
-  try {
-    await gh(token, `/repos/${full}/check-runs`, {
-      method: 'POST',
-      body: JSON.stringify({ name, head_sha: headSha, status: 'completed', conclusion, output: { title, summary } }),
-    });
-    return true;
-  } catch (e) {
-    console.warn(`createCheckRun(${name}) skipped: ${e.message}`);
-    return false;
-  }
-}
-export async function requestReviewers(token, full, prNumber, logins) {
-  const reviewers = (logins || []).filter((l) => l && !l.endsWith('[bot]'));
-  if (!reviewers.length) return false;
-  try {
-    await gh(token, `/repos/${full}/pulls/${prNumber}/requested_reviewers`, { method: 'POST', body: JSON.stringify({ reviewers }) });
-    return true;
-  } catch (e) {
-    console.warn(`requestReviewers skipped: ${e.message}`);
-    return false;
-  }
-}
-
 // --- One-repo sync: regenerate the README card block on doc-bot/card. CLAUDE.md gets a static
 // pointer SEEDED once (never rewritten). Human text below the card is never touched. ---
-export async function syncRepoRange({ token, llm, cfg, repoName, base, head }) {
+export async function syncRepoRange({ forge, token, llm, cfg, repoName, base, head }) {
   const meta = cfg.repos[repoName] || {};
   const full = `${cfg.org}/${repoName}`;
   // Working branch to document: per-repo `branch` override (e.g. "dev"), else the repo's real
   // default branch (auto-handles main vs master). The doc-bot/card PR is opened against it.
-  const branch = meta.branch || (await defaultBranch(token, full));
+  const branch = meta.branch || (await forge.defaultBranch(token, full));
 
   // Size-guard runs BEFORE any clone: an oversized PR is skipped without spending time/memory cloning.
   const isDiff = !!(base && head && base !== ZERO_SHA);
@@ -677,7 +408,7 @@ export async function syncRepoRange({ token, llm, cfg, repoName, base, head }) {
   let diffText = '';
   let changedFiles = null; // the compare()-file list, for reading whole bodies from the checkout
   if (isDiff) {
-    const cmp = await compare(token, full, base, head);
+    const cmp = await forge.compare(token, full, base, head);
     const nFiles = (cmp.files || []).length;
     const diffLines = (cmp.files || []).reduce((n, f) => n + (f.additions || 0) + (f.deletions || 0), 0);
     const maxFiles = cfg.skip?.maxChangedFiles ?? Infinity;
@@ -689,19 +420,19 @@ export async function syncRepoRange({ token, llm, cfg, repoName, base, head }) {
     diffText = buildDiffText(cmp.files, cfg.maxDiffChars);
     changedFiles = cmp.files || [];
   } else {
-    head = head || (await latestSha(token, full, branch));
+    head = head || (await forge.latestSha(token, full, branch));
     commitLines = [`(initial baseline at ${head.slice(0, 7)})`];
   }
 
-  await ensureBranch(token, full, cfg.prBranch, branch);
-  const readmePrev = (await fileContent(token, full, cfg.readmeFile, cfg.prBranch)) ?? '';
-  const claudePrev = (await fileContent(token, full, cfg.claudeFile, cfg.prBranch)) ?? '';
+  await forge.ensureBranch(token, full, cfg.prBranch, branch);
+  const readmePrev = (await forge.fileContent(token, full, cfg.readmeFile, cfg.prBranch)) ?? '';
+  const claudePrev = (await forge.fileContent(token, full, cfg.claudeFile, cfg.prBranch)) ?? '';
   const currentCard =
     extractBlock(readmePrev, cfg.cardMarkers.start, cfg.cardMarkers.end) ||
     `# ${repoName}\n\n_(seed — maintained by doc-bot)_`;
 
   // Deterministically build the LLM material — from a checkout at the exact head SHA when cloning is
-  // enabled (whole files, no API round-trips), else from the GitHub API (fallback). The clone is made
+  // enabled (whole files, no API round-trips), else from the forge API (fallback). The clone is made
   // right here, BEFORE the LLM call, so the model is grounded on real files, not just the patch.
   const cloneEnabled = cfg.clone?.enabled !== false;
   const maxRepoKB = cfg.clone?.maxRepoKB ?? Infinity;
@@ -711,7 +442,7 @@ export async function syncRepoRange({ token, llm, cfg, repoName, base, head }) {
     if (!isDiff) {
       baselineMaterial = repoDir
         ? gatherBaselineFromCheckout(repoDir, cfg.maxDiffChars)
-        : await gatherBaseline(token, full, branch, cfg.maxDiffChars);
+        : await gatherBaseline(forge, token, full, branch, cfg.maxDiffChars);
     } else if (repoDir) {
       checkoutFiles = readChangedFiles(repoDir, changedFiles, {
         maxFileBytes: cfg.clone?.maxFileBytes ?? 12000,
@@ -729,14 +460,14 @@ export async function syncRepoRange({ token, llm, cfg, repoName, base, head }) {
   let willClone = cloneEnabled;
   let cloneSkipNote = null;
   if (willClone && Number.isFinite(maxRepoKB)) {
-    const kb = await repoSizeKB(token, full);
+    const kb = await forge.repoSizeKB(token, full);
     if (kb > maxRepoKB) {
       willClone = false;
       cloneSkipNote = t('card.cloneSkipped', { kb, maxKB: maxRepoKB });
     }
   }
   const { card, flags } = willClone
-    ? await withRepoClone({ token, full, ref: head }, buildAndRun)
+    ? await withRepoClone({ forge, token, full, ref: head }, buildAndRun)
     : await buildAndRun(null);
   const outFlags = cloneSkipNote ? [cloneSkipNote, ...(flags || [])] : flags;
 
@@ -746,14 +477,14 @@ export async function syncRepoRange({ token, llm, cfg, repoName, base, head }) {
 
   let wrote = false;
   if (newReadme !== readmePrev) {
-    await putFile(token, full, cfg.prBranch, cfg.readmeFile, newReadme, `docs: sync ${cfg.readmeFile} card [skip ci]`);
+    await forge.putFile(token, full, cfg.prBranch, cfg.readmeFile, newReadme, `docs: sync ${cfg.readmeFile} card [skip ci]`);
     wrote = true;
   }
 
   // CLAUDE.md: seed the static pointer ONCE if the context block is absent; never rewrite it after.
   if (!claudePrev.includes(cfg.claudeMarkers.start)) {
     const seeded = upsertBlock(claudePrev, cfg.claudeMarkers.start, cfg.claudeMarkers.end, CLAUDE_POINTER);
-    await putFile(token, full, cfg.prBranch, cfg.claudeFile, seeded, `docs: seed ${cfg.claudeFile} pointer [skip ci]`);
+    await forge.putFile(token, full, cfg.prBranch, cfg.claudeFile, seeded, `docs: seed ${cfg.claudeFile} pointer [skip ci]`);
     wrote = true;
   }
 

@@ -72,7 +72,7 @@ function args(argv) {
 }
 
 async function main() {
-  const { ensureBranch, putFile, ensurePR, mergeCardPR, fileContent, defaultBranch } = await import('./core.mjs');
+  const { ensureBranch, putFile, ensurePR, mergeCardPR, fileContent, defaultBranch } = await import('./forge/github.mjs');
   const a = args(process.argv.slice(2));
   const token = process.env.GH_TOKEN;
   if (!a.dir || !a.repo || !a.service || !token) {

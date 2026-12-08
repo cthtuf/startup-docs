@@ -8,10 +8,11 @@
 //                  DNS was being switched, the certificate did not match, the queue was full).
 // --ids          — GUIDs from the {at:'dropped'} / {at:'dead'} log lines (that is X-GitHub-Delivery) or numeric
 //                  delivery ids. GitHub saw such events as accepted (202), so their status is not checked here.
-// GitHub keeps the delivery log for 3 days — older ones cannot be redelivered.
+// GitHub keeps the delivery log for 3 days — older ones cannot be redelivered. GitHub only: Forgejo has no
+// redelivery API, the sweep picks up what was lost (sweep.mjs, flag sweep.enabled / BOT_SWEEP).
 
 import { pathToFileURL } from 'node:url';
-import { appJwt } from './github-app.mjs';
+import { appJwt } from './forge/github.mjs';
 import { brand } from './config.mjs';
 
 const API = 'https://api.github.com';

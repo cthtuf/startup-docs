@@ -5,8 +5,9 @@
 
 import './test-env.mjs'; // template defaults, not the fork's config.local.json
 import {
-  parseBool, resolveRepoMeta, cardEnabled, isSyncBranch, sameOrg, loadRepoMeta, listOrgRepos,
+  parseBool, resolveRepoMeta, cardEnabled, isSyncBranch, sameOrg,
 } from './repo-settings.mjs';
+import { loadRepoMeta, listOrgRepos } from './forge/github.mjs';
 import { resolveReviewCfg } from './review.mjs';
 
 let failures = 0;
