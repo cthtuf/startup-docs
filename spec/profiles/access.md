@@ -72,7 +72,8 @@ domains:
           - task: <task url>
             note: <what differs>
     exclude: [<id>, …]                # active records another service enforces
-    watch: [<path prefix>, …]         # impact: changed unlabelled functions here are listed
+    watch: [<path prefix>, …]         # impact lists, under these prefixes, changed unlabelled functions in code
+                                      # and changed lines of other files (a threshold YAML) that name no record
 ```
 
 - **Enforcement points** are code labels: `@access("<id>")` on the function that decides or enforces the record

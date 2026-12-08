@@ -2,8 +2,9 @@
 
 Touched = a changed Python function carries a code label; a changed line of another file carries a label or a
 `spec:` tag; a changed line of spec-binding.yaml sits under a record's key. The report then follows the profile:
-dependents, surfaces, tests. Changed functions without a label under the domain's `watch` paths are listed
-separately: the reviewer decides whether a number outside the norm changed.
+dependents, surfaces, tests. Under the domain's `watch` paths, changed functions without a label and changed lines
+of other files that name no record (a threshold in a YAML file, say) are listed separately: the reviewer decides
+whether a number outside the norm changed.
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ def git_diff(root: Path, base: str) -> str:
 class Impact:
     touched: dict[str, dict[str, list[str]]] = field(default_factory=dict)  # domain → id → refs
     unlabeled: list[str] = field(default_factory=list)
+    unlabeled_lines: list[str] = field(default_factory=list)  # `path:line` of non-Python files under `watch`
     binding_changed: bool = False
     docs_sha_changed: bool = False
 
@@ -101,28 +103,37 @@ def impact(service: Service, lines: dict[str, set[int]]) -> Impact:
                 for label in fn.labels:
                     by_domain[owner[label.name]][label.id].append(label.ref)
                     labelled.add((path, fn.name))
-                if not fn.labels:
-                    for c in service.contexts:
-                        if any(path.startswith(w) for w in c.block.get("watch") or []):
-                            out.unlabeled.append(f"{path}::{fn.name}")
-                            break
+                if not fn.labels and watched(service, path):
+                    out.unlabeled.append(f"{path}::{fn.name}")
         rows = text.splitlines()
+        list_lines = not path.endswith(".py") and watched(service, path)
         for n in sorted(changed):
-            if n > len(rows):
-                continue
-            line = rows[n - 1]
-            for domain, rid in lab.spec_tags_in(line):
-                if domain in by_domain:
-                    by_domain[domain][rid].append(f"{path}:{n}")
-            if path.endswith(".py"):
-                continue  # Python labels come from the functions above
-            for rid in lab.candidate_ids(line) - {i for _, i in lab.spec_tags_in(line)}:
-                for c in service.contexts:
-                    if rid in known[c.domain] and f"{path}:{n}" not in by_domain[c.domain][rid]:
-                        by_domain[c.domain][rid].append(f"{path}:{n}")
+            named = False
+            if 1 <= n <= len(rows):
+                line = rows[n - 1]
+                for domain, rid in lab.spec_tags_in(line):
+                    if domain in by_domain:
+                        by_domain[domain][rid].append(f"{path}:{n}")
+                        named = True
+                if path.endswith(".py"):
+                    continue  # Python labels come from the functions above
+                for rid in lab.candidate_ids(line) - {i for _, i in lab.spec_tags_in(line)}:
+                    for c in service.contexts:
+                        if rid in known[c.domain]:
+                            named = True
+                            if f"{path}:{n}" not in by_domain[c.domain][rid]:
+                                by_domain[c.domain][rid].append(f"{path}:{n}")
+            if list_lines and not named:
+                out.unlabeled_lines.append(f"{path}:{max(n, 1)}")
     out.touched = {d: {k: sorted(set(v)) for k, v in ids.items()} for d, ids in by_domain.items() if ids}
     out.unlabeled = sorted(set(out.unlabeled))
+    out.unlabeled_lines = sorted(set(out.unlabeled_lines), key=lambda r: (r.rsplit(":", 1)[0], int(r.rsplit(":", 1)[1])))
     return out
+
+
+def watched(service: Service, path: str) -> bool:
+    """The path sits under some domain's `watch` prefixes."""
+    return any(path.startswith(w) for c in service.contexts for w in c.block.get("watch") or [])
 
 
 def report(service: Service, found: Impact) -> str:
@@ -134,12 +145,15 @@ def report(service: Service, found: Impact) -> str:
     for ctx in service.contexts:
         parts += ctx.plugin.impact_lines(ctx, found.touched.get(ctx.domain, {}))
     parts += ["### Changed functions without a label (under `watch`)", "", *([f"- `{r}`" for r in found.unlabeled] or ["- none"]), ""]
+    parts += ["### Changed watched files without a label (under `watch`)", "",
+              *([f"- `{r}`" for r in found.unlabeled_lines] or ["- none"]), ""]
     return "\n".join(parts)
 
 
 def as_json(service: Service, found: Impact) -> str:
     refs = sorted(f"{service.binding.product}/{d}/{rid}" for d, ids in found.touched.items() for rid in ids)
-    return json.dumps({"records": refs, "unlabeled": found.unlabeled, "binding_changed": found.binding_changed,
+    return json.dumps({"records": refs, "unlabeled": found.unlabeled, "unlabeled_lines": found.unlabeled_lines,
+                       "binding_changed": found.binding_changed,
                        "docs_sha_changed": found.docs_sha_changed}, indent=2) + "\n"
 
 

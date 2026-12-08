@@ -135,7 +135,7 @@ the docs revision it pins (`pip install <docs checkout>/tools/spec-check`).
 | `spec-check scan --service <svc> --docs <docs>` | local | the labels found |
 | `spec-check matrix --service <svc> --docs <docs> [--format json] [--strict]` | service CI | REQ → norm records → tests → e2e cases (`covers`); an active REQ with an empty row is «not verified» |
 | `spec-check map --service <svc> --docs <docs> --out <dir>` | service CI | the MAP and the matrix at their docs paths (below) |
-| `spec-check impact --service <svc> --docs <docs> --base <ref>` | `dev-implement`, `dev-self-review` | records a diff touches, their dependents, surfaces and tests; changed unlabelled functions |
+| `spec-check impact --service <svc> --docs <docs> --base <ref>` | `dev-implement`, `dev-self-review` | records a diff touches, their dependents, surfaces and tests; under `watch`, changed unlabelled functions and changed lines of other files that name no record |
 | `spec-check golden --service <svc> --docs <docs> [--update]` | local (calc) | runs the service's golden test |
 | `spec-check ac --docs <docs> --plan <slug> [--repo n=p …]` | `dev-gate` | a plan's acceptance criteria against tags ([plans/README.md](../plans/README.md)) |
 
