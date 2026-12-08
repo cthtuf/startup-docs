@@ -58,7 +58,6 @@ requirements is enabled by a flag in the bot configuration (see [`bot/README.md`
   `superseded_by`.
 - A cancellation is `status: deprecated`.
 - The `MUST` text in an active file is never edited: it is replaced by a new requirement.
-- The index below is updated in the same PR as the files.
 - When the requirement defines observable computed or behavioural rules, the same PR adds `proposed` norm
   records in `spec/` (see [spec/README.md](../spec/README.md#lifecycle)). A new version lists the records
   whose `basis` cites the superseded REQ under «Norm records to review».
@@ -68,10 +67,3 @@ requirements is enabled by a flag in the bot configuration (see [`bot/README.md`
 A plan lists the active requirements in its header (`Requirements: REQ-n, …`) and in section 9 explains
 how the change complies with each. A change that needs a requirement to change is not planned until the
 product owner releases a new version of the requirement. See [plans/README.md](../plans/README.md).
-
-## Index
-
-| ID | Title | Status | Domain | Products |
-|---|---|---|---|---|
-| [REQ-1](example/REQ-1.md) | Amounts are shown without VAT (template sample) | active | Calculation | example |
-| [REQ-2](example/REQ-2.md) | Invoices are visible within the organization, changed by accountants only (template sample) | active | Access | example |

@@ -38,8 +38,8 @@ mirror (`requirements/`), the norm (`spec/`) and the doc bot's code (`bot/`). On
   has a criterion (`spec-check ac --docs . --plan <slug>`).
 - **The plan merge gate** (a header requirement missing or not `active` in the mirror) is decided by the bot
   without the LLM; it is not a finding to repeat.
-- **Requirements change only through a `req: REQ-n …` PR** that updates the index in the same PR; the
-  `MUST` text of an active requirement is not edited.
+- **Requirements change only through a `req: REQ-n …` PR**; the `MUST` text of an active requirement is not
+  edited.
 - **Norm records follow [spec/README.md](spec/README.md).** The `definition` or `statement` of an
   `active` record is not edited in place: it is superseded, by a human decision. A record whose
   `basis` is free text, or cites a missing or inactive REQ, is a finding (`spec-check norm`). So is a record
