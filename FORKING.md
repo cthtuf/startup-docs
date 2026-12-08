@@ -53,7 +53,7 @@ startup-docs                    the method template (this repository)
    Sync works the same way in both cases.
 2. **Fill in what the company fork owns** (in its working language):
    - its **version delta** — for example, `ecosystem/v1.1/` with its contours, providers and product names
-     (see the [versioning rule](ecosystem/README.md#versioning-rule)); never edit `ecosystem/v1/` itself;
+     (see the [versioning rule](ecosystem/README.md)); never edit `ecosystem/v1/` itself;
    - **platform plans** in `plans/`;
    - **`requirements/`** (`requirements/all/`, then per product);
    - **norm records** in `spec/all/` and per product (see [spec/README.md](spec/README.md));

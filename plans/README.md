@@ -69,17 +69,17 @@ place of `Idea`.
 
 Every section is present, even if the answer is "no impact" (with one sentence why).
 
-| # | Section | What goes in it | Basis in the canon |
+| # | Section | What goes in it | Basis in the canon (topic doc of the current `ecosystem/` version) |
 |---|---|---|---|
 | 1 | **Goal & scope** | the goal in one paragraph, boundaries, what is out of scope, open product questions (as links, not decisions) | — |
 | 2 | **Docs basis** | the exact `ecosystem/<version>/…` files the plan relies on | [ecosystem/](../ecosystem/README.md) |
 | 3 | **Change outline** | steps and files per repository; slices with an overlap map | — |
-| 3a | **What we reuse** | for each new field, status, table, endpoint, flag — which existing mechanism was checked and why it does not fit (or why it was chosen) | [01](../ecosystem/v1/01-architecture.md) |
-| 4 | **Auth impact** | IdP, OIDC, claims, JWT validation, API keys, scopes | [02](../ecosystem/v1/02-authentication.md) |
-| 5 | **Billing impact** | features, privileges, usage metrics, LLM gateway keys, pricing plans, state cache | [03](../ecosystem/v1/03-billing-and-entitlements.md) |
-| 6 | **A2A / contract impact** | agent card, envelope, statuses, output modes, `confirm_mode`, registry, MCP | [04](../ecosystem/v1/04-a2a-conventions.md), [05](../ecosystem/v1/05-agent-registry-and-routing.md), [10](../ecosystem/v1/10-mcp-surfaces.md) |
-| 7 | **Deploy impact** | new service or scope, runtime secrets, ingress, CI/CD, fork configuration | [07](../ecosystem/v1/07-tenancy-products-contours.md) |
-| 8 | **Data & migrations** | schemas, migrations, backfills, shared databases, queues, retention | [08](../ecosystem/v1/08-state-and-queues.md), [09](../ecosystem/v1/09-files-and-artifacts.md) |
+| 3a | **What we reuse** | for each new field, status, table, endpoint, flag — which existing mechanism was checked and why it does not fit (or why it was chosen) | architecture |
+| 4 | **Auth impact** | IdP, OIDC, claims, JWT validation, API keys, scopes | authentication |
+| 5 | **Billing impact** | features, privileges, usage metrics, LLM gateway keys, pricing plans, state cache | billing |
+| 6 | **A2A / contract impact** | agent card, envelope, statuses, output modes, `confirm_mode`, registry, MCP | A2A conventions, agent registry, MCP surfaces |
+| 7 | **Deploy impact** | new service or scope, runtime secrets, ingress, CI/CD, fork configuration | tenancy and contours |
+| 8 | **Data & migrations** | schemas, migrations, backfills, shared databases, queues, retention | state and queues, files and artifacts |
 | 9 | **Blast radius & sign-off** | what breaks on a mistake, what needs an engineer's sign-off, how each requirement from the header is met | — |
 | 10 | **Verification** | the [acceptance-criteria table](#acceptance-criteria), then the engineering checks: typecheck, linters, chart and terraform plans | — |
 
@@ -103,7 +103,7 @@ Every section is present, even if the answer is "no impact" (with one sentence w
   the canon.
 - **A new agent** has its own plan shape: scaffold from the agent template and the closest reference
   agent, cognition, billing (feature, privilege, metric), card and registry, deployment. Checklist —
-  [05 §8](../ecosystem/v1/05-agent-registry-and-routing.md#8-adding-an-agent).
+  the «adding an agent» section of the agent-registry doc.
 - **A UI-heavy change** comes with a visual plan (mockups and screenshots per surface) in
   `plans/<slug>/`, reviewed in the same PR.
 
