@@ -19,6 +19,7 @@ import {
   fitReviewPrompt, promptBytes, diffOmittedFiles, coverageNote, promptTooLargeBody, PROMPT_TOO_LARGE_MARKER,
   parseRequirementFile, selectActiveRequirements, renderRequirementsSection, requirementsAttr, loadRequirements,
   planGateFindings, planGateSection, acFindings, acSection, applyDeterministic,
+  specRecordsOf, specBasisCheck, specBasisSection, namedTexts,
 } from './review.mjs';
 import { planGate } from './ac.mjs';
 import { generateKeyPairSync } from 'node:crypto';
@@ -210,6 +211,25 @@ ok(!pm2.includes('components.md') && pm2.includes('THE PLAN'), 'buildPlanReviewU
   ok(JSON.stringify(dm.kinds) === '["plan","ecosystem"]', 'docKindsOf: mixed PR → both kinds');
   ok(docKindsOf([{ filename: 'ecosystem/v1/old.md', status: 'removed' }], 'x').kinds[0] === 'ecosystem', 'docKindsOf: a removed ecosystem doc is still reviewed');
   ok(docKindsOf([{ filename: 'bot/core.mjs', status: 'modified' }, { filename: 'ecosystem/diagram.png', status: 'added' }], 'feat/x').kinds.length === 0, 'docKindsOf: bot code / non-md → not a docs PR');
+  const ds = docKindsOf([
+    { filename: 'spec/alpha/calc/quantities.yaml', status: 'modified' },
+    { filename: 'spec/alpha/access/rules.yaml', status: 'added' },
+    { filename: 'spec/beta/calc/principles.yaml', status: 'renamed', previous_filename: 'spec/beta/calc/old.yaml' },
+    { filename: 'spec/alpha/calc/MAP.svc.md', status: 'modified' },
+    { filename: 'spec/alpha/matrix.svc.json', status: 'modified' },
+  ], 'feat/norm');
+  ok(JSON.stringify(ds.kinds) === '["spec"]' && ds.spec.length === 3 && !ds.spec.some((f) => /MAP|matrix/.test(f)), 'docKindsOf: spec records → kind spec; the generated MAP and matrix are not');
+  ok(JSON.stringify(ds.specBase) === '["spec/alpha/calc/quantities.yaml","spec/beta/calc/old.yaml"]', 'docKindsOf: specBase — paths at base (a rename\'s old path, no added file)');
+  ok(JSON.stringify(ds.specDomains.sort()) === '["alpha/access","alpha/calc","beta/calc"]', 'docKindsOf: specDomains — the touched <product>/<domain> directories');
+  ok(docKindsOf([{ filename: 'spec/alpha/calc/MAP.svc.md', status: 'modified' }, { filename: 'spec/alpha/matrix.svc.json', status: 'added' }], 'doc-bot/spec-map-svc').kinds.length === 0, 'docKindsOf: a MAP-only publish PR → not a docs PR');
+  ok(docKindsOf([{ filename: 'spec/profiles/calc.md', status: 'modified' }], 'x').kinds[0] === 'spec' && docKindsOf([{ filename: 'spec/alpha/calc/quantities.yaml', status: 'removed' }], 'x').kinds[0] === 'spec', 'docKindsOf: a profile edit and a removed record file are spec too');
+  const sm = buildPlanReviewUserMessage({ full: 'acme/docs', prNumber: 4, baseRef: 'main', headSha: 'h', kinds: ['spec'], specText: 'SPEC-HEAD', specBaseText: 'SPEC-BASE', specDomainText: 'SPEC-DOMAIN', specBasis: '\n\n--- SPEC BASIS (x) ---\nall 1', ecoText: 'ECO', diffText: 'D' });
+  ok(sm.includes('DOC KINDS CHANGED: spec') && sm.includes('norm records (spec/<product>/<domain>/)') && sm.includes('CHANGED SPEC FILES (full text at head) ---\nSPEC-HEAD') && sm.includes('AT BASE') && sm.includes('SPEC-BASE') && sm.includes('SPEC-DOMAIN') && !sm.includes('THE PLAN') && !sm.includes('CHANGED REQUIREMENTS'),
+    'buildPlanReviewUserMessage: spec sections (head, base, the domain\'s other records), no plan / requirement section');
+  ok(sm.indexOf('SPEC BASIS') < sm.indexOf('CHANGED SPEC FILES'), 'buildPlanReviewUserMessage: the basis facts come before the files');
+  ok(!pm.includes('CHANGED SPEC FILES'), 'buildPlanReviewUserMessage: no spec section on a plan PR');
+  const blank = buildPlanReviewUserMessage({ full: 'acme/docs', prNumber: 4, baseRef: 'main', headSha: 'h', kinds: ['spec'], diffText: 'D' });
+  ok(blank.includes('(removed or unreadable — see the diff)') && blank.includes('(none — new files)'), 'buildPlanReviewUserMessage: empty spec material → placeholders');
   const ctx = ecosystemContextDocs(['ecosystem/v2.4/03-mcp.md', 'ecosystem/v2.4/05-x.md']);
   ok(ctx.includes('ecosystem/README.md') && ctx.includes('ecosystem/v2.4/README.md') && ctx.includes('ecosystem/v2.4/CHANGELOG.md') && ctx.length === 3, 'ecosystemContextDocs: root README + the version folder README/CHANGELOG, deduped');
   const idx = buildPlansIndex([{ path: 'plans/a.md', text: '> MOVED\n\n# Plan: Alpha\n' }, { path: 'plans/b.md', text: 'no title' }]);
@@ -542,9 +562,9 @@ const APPROVE_LINE = 'Verdict: no changes required.';
   const appKey = privateKey.export({ type: 'pkcs1', format: 'pem' });
   const realFetch = globalThis.fetch;
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
-  const runPlan = async ({ llmReply, verifyReply, meta = {}, planReview = {} }) => {
+  const runPlan = async ({ llmReply, verifyReply, meta = {}, planReview = {}, files = null, headRef = 'plan/x', contents = {}, command = false }) => {
     const posted = [];
-    const seen = { llm: [], verify: [], urls: [] };
+    const seen = { llm: [], verify: [], urls: [], issueComments: [] };
     const llm = async (sys, user) => { seen.llm.push(user); return llmReply; };
     const verifyLlm = async (sys, user) => { seen.verify.push({ sys, user }); return verifyReply(sys); };
     globalThis.fetch = async (url, init = {}) => {
@@ -557,21 +577,31 @@ const APPROVE_LINE = 'Verdict: no changes required.';
       const comp = /\/repos\/(beta|cfg)\/comp\/contents\/components\.md\?ref=main$/.exec(uu);
       if (comp) return reply(200, { sha: 'k', content: Buffer.from(`COMPONENTS-OF-${comp[1]}`).toString('base64') });
       if (uu.includes('/contents/') && m === 'PUT') return reply(201, {});
+      const cm = /\/repos\/acme\/on-repo\/contents\/(.+)\?ref=(.+)$/.exec(uu);
+      const ck = cm && `${decodeURI(cm[1])}@${decodeURIComponent(cm[2])}`;
+      if (ck && ck in contents) {
+        const v = contents[ck];
+        return reply(200, Array.isArray(v) ? v : { sha: 'c', content: Buffer.from(v).toString('base64') });
+      }
       if (uu.includes('/contents/')) return reply(404, { message: 'Not Found' });
+      if (uu.includes('/issues/5/comments') && m === 'POST') { seen.issueComments.push(JSON.parse(init.body).body); return reply(201, { id: 77 }); }
+      if (uu.includes('/issues/comments/') && uu.endsWith('/reactions')) return reply(201, {});
       if (uu.includes('/pulls/5/reviews') && m === 'POST') { posted.push(JSON.parse(init.body)); return reply(200, { id: 9 }); }
       if (uu.includes('/pulls/5/reviews')) return reply(200, [{ user: bot, state: 'COMMENTED', commit_id: 'old1234567', body: `Previous review.\n\n${HUMAN}`, submitted_at: '2026-11-01T10:00:00Z' }]);
       if (uu.includes('/pulls/5/comments')) return reply(200, [{ user: { type: 'User', login: 'owner' }, path: 'plans/x.md', line: 2, in_reply_to_id: 3, body: 'Decided: keeping X (owner)', created_at: '2026-11-01T11:00:00Z' }]);
       if (uu.includes('/issues/5/comments')) return reply(200, [{ user: { type: 'User', login: 'dev' }, body: 'Fixed section 2', created_at: '2026-11-01T12:00:00Z' }]);
-      if (uu.includes('/pulls/5/files')) return reply(200, [{ filename: 'plans/x.md', status: 'modified', patch: '@@ -1,1 +1,3 @@\n a\n+b\n+c' }]);
+      if (uu.includes('/pulls/5/files')) return reply(200, files || [{ filename: 'plans/x.md', status: 'modified', patch: '@@ -1,1 +1,3 @@\n a\n+b\n+c' }]);
       if (uu.includes('/pulls/5/requested_reviewers')) return reply(201, {});
       if (uu.endsWith('/repos/acme/on-repo/pulls/5')) {
-        return reply(200, { number: 5, state: 'open', draft: false, title: 'plan: x', body: 'Owner decision: tariffs stay as they are.', user: { type: 'User', login: 'dev' }, head: { sha: 'h1', ref: 'plan/x' }, base: { ref: 'main' } });
+        return reply(200, { number: 5, state: 'open', draft: false, title: 'plan: x', body: 'Owner decision: tariffs stay as they are.', user: { type: 'User', login: 'dev' }, head: { sha: 'h1', ref: headRef }, base: { ref: 'main' } });
       }
       return reply(404, { message: `unexpected ${m} ${uu}` });
     };
     const pcfg = { ...cfg, stateRepo: 'acme/docs', stateBranch: 'doc-bot/state', clone: { enabled: false }, planReview, repos: { 'on-repo': { ...meta, review: { enabled: true, mode: 'plan', ...meta.review } } } };
     try {
-      const out = await handleReviewGate({ event: 'pull_request', payload: prEv({ headRef: 'plan/x' }), llm, verifyLlm, cfg: pcfg, appId: 1, appKey });
+      const out = command
+        ? await handleReviewCommand({ payload: { action: 'created', issue: { number: 5, pull_request: {} }, repository: { name: 'on-repo', owner: { login: 'acme' } }, comment: { id: 1, user: { type: 'User', login: 'dev' }, author_association: 'MEMBER', body: '/docs-review' } }, llm, verifyLlm, cfg: pcfg, appId: 1, appKey })
+        : await handleReviewGate({ event: 'pull_request', payload: prEv({ headRef }), llm, verifyLlm, cfg: pcfg, appId: 1, appKey });
       return { out, posted, seen };
     } finally {
       globalThis.fetch = realFetch;
@@ -612,6 +642,68 @@ const APPROVE_LINE = 'Verdict: no changes required.';
   console.warn = realWarn;
   ok(locked.posted[0]?.event === 'APPROVE' && !locked.seen.llm[0]?.includes('components.md (the map'), 'e2e plan: unreachable components repo → review still posted, no components section');
   ok(warns.some((w) => w.includes('locked/comp/components.md')), 'e2e plan: the unreachable components repo is logged');
+
+  // A spec PR in a plan-mode repo is reviewed (it used to be skipped as «not a docs PR»), with the spec material.
+  const recBase = '- id: amount\n  definition: >-\n    Old text.\n  basis:\n    - req: REQ-1\n  status: active\n';
+  const recHead = '- id: amount\n  definition: >-\n    New text.\n  basis:\n    - req: REQ-1\n    - req: REQ-9\n  status: active\n';
+  const specRun = await runPlan({
+    ...approveOnly, headRef: 'feat/norm',
+    files: [{ filename: 'spec/alpha/calc/quantities.yaml', status: 'modified', patch: '@@ -1,3 +1,3 @@\n - id: amount\n-    Old text.\n+    New text.' }],
+    contents: {
+      'spec/alpha/calc/quantities.yaml@h1': recHead,
+      'spec/alpha/calc/quantities.yaml@main': recBase,
+      'spec/alpha/calc@h1': [{ type: 'file', name: 'quantities.yaml', path: 'spec/alpha/calc/quantities.yaml' }, { type: 'file', name: 'principles.yaml', path: 'spec/alpha/calc/principles.yaml' }, { type: 'file', name: 'MAP.svc.md', path: 'spec/alpha/calc/MAP.svc.md' }],
+      'spec/alpha/calc/principles.yaml@h1': '- id: P1\n  statement: PRINCIPLE-TEXT\n  basis:\n    - req: REQ-1\n  status: active\n',
+      'requirements@h1': [{ type: 'dir', name: 'alpha' }],
+      'requirements/alpha@h1': [{ type: 'file', name: 'REQ-1.md', path: 'requirements/alpha/REQ-1.md' }],
+      'requirements/alpha/REQ-1.md@h1': '---\nid: REQ-1\ntitle: One\nstatus: active\ndomain: calc\n---\nMUST one',
+    },
+  });
+  const specMsg = specRun.seen.llm[0] || '';
+  ok(specRun.posted[0]?.event === 'APPROVE' && specRun.out.results[0].docKinds?.join() === 'spec', 'e2e spec: a plan-mode repo reviews a spec-only PR');
+  ok(specMsg.includes('DOC KINDS CHANGED: spec') && specMsg.includes('New text.') && specMsg.includes('Old text.') && specMsg.includes('PRINCIPLE-TEXT') && !specMsg.includes('MAP.svc.md'),
+    'e2e spec: head text, base text and the other record files of the domain (not the generated MAP) reach the prompt');
+  ok(specMsg.includes('alpha/calc/amount (active) cites REQ-9 — missing in on-repo/requirements@h1') && !specMsg.includes('cites REQ-1 '), 'e2e spec: the basis check against the mirror at head flags only the missing REQ');
+
+  // A review command on a PR the plan-mode repo does not review gets an answer, not a log line only.
+  const botOnly = await runPlan({ ...approveOnly, headRef: 'feat/bot', files: [{ filename: 'bot/core.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' }], command: true });
+  ok(botOnly.out.result?.skipped === 'plan-mode repo, not a docs PR' && botOnly.seen.issueComments.length === 1 && botOnly.seen.issueComments[0].includes('spec/') && !botOnly.posted.length && !botOnly.seen.llm.length,
+    'e2e plan: the review command on a non-docs PR → a comment saying why, no review');
+  const botAuto = await runPlan({ ...approveOnly, headRef: 'feat/bot', files: [{ filename: 'bot/core.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' }] });
+  ok(botAuto.out.results[0].skipped === 'plan-mode repo, not a docs PR' && !botAuto.seen.issueComments.length, 'e2e plan: an automatic trigger on a non-docs PR stays quiet');
+}
+
+// --- Norm records in a docs PR: the basis check and the prompt parts ---
+{
+  const q = [
+    '# Quantities.', '', '- id: a', '  definition: x', '  basis:', '    - req: REQ-1', '    - plan: p#3', '  status: active', '',
+    '- id: b', '  definition: y', '  basis:', '    - req: "REQ-2"', '  status: proposed', '',
+    '- id: c', '  definition: z', '  basis:', '    - req: REQ-3', '  status: superseded', '',
+  ].join('\n');
+  const recs = specRecordsOf([
+    { path: 'spec/alpha/calc/quantities.yaml', text: q },
+    { path: 'spec/alpha/calc/surfaces.yaml', text: '- id: screen\n  name: Screen\n' },
+    { path: 'spec/README.md', text: '- id: nope\n  status: active\n' },
+  ]);
+  ok(JSON.stringify(recs.map((r) => [r.ref, r.status, r.reqs.join()])) === '[["alpha/calc/a","active","REQ-1"],["alpha/calc/b","proposed","REQ-2"],["alpha/calc/c","superseded","REQ-3"]]',
+    'specRecordsOf: records with status and req refs; vocabulary entries and non-record files skipped');
+  const reqs = [
+    { id: 'REQ-1', status: 'proposed', path: 'requirements/alpha/REQ-1.md' },
+    { id: 'REQ-2', status: 'proposed', path: 'requirements/all/REQ-2.md' },
+    { id: 'REQ-3', status: 'deprecated', path: 'requirements/alpha/REQ-3.md' },
+  ];
+  const chk = specBasisCheck(recs, reqs);
+  ok(chk.checked === 2 && chk.problems.length === 1 && chk.problems[0].record === 'alpha/calc/a' && chk.problems[0].state === 'proposed',
+    'specBasisCheck: an active record citing a proposed REQ is flagged; a proposed one may cite it (all/ counts); superseded records are not checked');
+  const other = specBasisCheck(recs, [{ id: 'REQ-1', status: 'active', path: 'requirements/beta/REQ-1.md' }, { id: 'REQ-2', status: 'active', path: 'requirements/alpha/REQ-2.md' }]);
+  ok(other.problems.length === 1 && other.problems[0].req === 'REQ-1' && other.problems[0].state === 'missing', 'specBasisCheck: a REQ of another product is missing');
+  const sec = specBasisSection({ ...chk, source: 'docs/requirements@h' });
+  ok(sec.includes('SPEC BASIS') && sec.includes('- alpha/calc/a (active) cites REQ-1 — proposed in docs/requirements@h'), 'specBasisSection: one line per problem');
+  ok(specBasisSection({ problems: [], checked: 4, source: 's' }).endsWith('all 4 req: references resolve (s)') && specBasisSection({ error: 'boom' }).endsWith('(unavailable: boom)') && specBasisSection(null) === '',
+    'specBasisSection: clean, error and off');
+  const nt = namedTexts([{ path: 'a', text: 'AAAA' }, { path: 'gone', text: null }, { path: 'b', text: 'BBBBBBBB' }, { path: 'c', text: 'C' }], { maxFileBytes: 6, maxTotalBytes: 10 });
+  ok(nt.startsWith('### a\nAAAA') && !nt.includes('gone') && nt.includes('### b\nBBBBBB\n...[truncated]...') && nt.includes('total byte budget reached') && !nt.includes('### c'),
+    'namedTexts: removed files skipped, per-file cap, total budget');
 }
 
 // --- Base-merge re-approval (base-merge.mjs) ---
