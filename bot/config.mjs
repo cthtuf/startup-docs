@@ -12,6 +12,7 @@
 //   review.botLogin              ← BOT_LOGIN (the bot's login; required for Forgejo — the bot recognises itself by it)
 //   review.contractSource.repo   ← BOT_CONTRACT_REPO (the review contract repo; the path comes from the config)
 //   planReview.componentsRepo    ← BOT_COMPONENTS_REPO
+//     (both repos may be overridden per docs repo by <prefix>CONTRACT_REPO / <prefix>COMPONENTS_REPO — repo-settings.mjs)
 //   sweep.enabled                ← BOT_SWEEP (true/false) — walk of open PRs without a review (sweep.mjs)
 //   org / stateRepo              ← BOT_ORG / BOT_STATE_REPO — only with FORGE=forgejo
 import { readFileSync, existsSync } from 'node:fs';

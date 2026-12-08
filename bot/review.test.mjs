@@ -328,6 +328,12 @@ ok(commandGateDecision({ payload: icom({ assoc: 'NONE' }), cfg: noAssocCfg }).ok
   ok(!contractConfigured({ review: { contractSource: null } }) && !contractConfigured({}) && !contractConfigured({ review: { contractSource: {} } }),
     'contractConfigured: null / absent / empty → not configured (code review skipped)');
   ok(contractConfigured({ review: { contractSource: { repo: 'acme/dev-kit' } } }), 'contractConfigured: half-configured counts as configured (and then throws)');
+  // Per-repo contract repo (<prefix>CONTRACT_REPO → rc.contractRepo): replaces the repo, path/ref stay instance-wide.
+  const s3 = resolveContractSource({ review: { contractSource: { repo: 'acme/dev-kit', path, ref: 'v1' } } }, { contractRepo: 'beta/kit' });
+  ok(s3.repo === 'beta/kit' && s3.path === path && s3.ref === 'v1', 'resolveContractSource: rc.contractRepo wins, path + ref from the config');
+  ok(resolveContractSource({ review: { contractSource: { repo: 'acme/dev-kit', path } } }, { contractRepo: null }).repo === 'acme/dev-kit', 'resolveContractSource: no per-repo value → the config repo');
+  threw = false; try { resolveContractSource({ review: { contractSource: null } }, { contractRepo: 'beta/kit' }); } catch { threw = true; }
+  ok(threw && contractConfigured({ review: { contractSource: null } }, { contractRepo: 'beta/kit' }), 'resolveContractSource: per-repo repo without an instance path → configured, throws (half-configured)');
 
   const good = 'You are a senior reviewer…\n## Output\n{"verdict":"approve|request_changes|comment"}\n';
   ok(checkContract(`  ${good}  `, 'x') === good.trim(), 'checkContract: valid contract is returned trimmed');
@@ -355,6 +361,24 @@ ok(commandGateDecision({ payload: icom({ assoc: 'NONE' }), cfg: noAssocCfg }).ok
   globalThis.fetch = async () => reply(200, { sha: 'blob2', content: Buffer.from(withLang).toString('base64') });
   const cl = await loadReviewContract({ cfg: { review: { contractSource: { repo: 'acme/dev-kit', path, ref: 'main' } } }, deps: { tokenFor } });
   ok(cl.system.endsWith('Write in English.') && !cl.system.includes('{{'), 'loadReviewContract: {{OUTPUT_LANGUAGE}} filled with the bot language');
+
+  seen.length = 0;
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), auth: init?.headers?.Authorization });
+    if (String(url).endsWith('/repos/beta/kit')) return reply(200, { default_branch: 'trunk' });
+    return reply(200, { sha: 'blob3', content: Buffer.from(good).toString('base64') });
+  };
+  const cp = await loadReviewContract({ cfg: cfgC, rc: { contractRepo: 'beta/kit' }, deps: { tokenFor } });
+  ok(cp.source === 'beta/kit@trunk blob=blob3' && seen.every((x) => x.url.includes('/repos/beta/kit') && x.auth === 'Bearer tok:beta/kit'),
+    'loadReviewContract: per-repo contract repo → fetched from it, with a token for it');
+  // No access to the per-repo contract repo (another owner without the App): throws like a missing contract, logs the repo.
+  const errs = [];
+  const realErr = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  const noAccess = await loadReviewContract({ cfg: cfgC, rc: { contractRepo: 'other/kit' }, deps: { tokenFor: async () => { throw new Error('GitHub 404 /repos/other/kit/installation'); } } })
+    .then(() => null, (e) => e);
+  console.error = realErr;
+  ok(noAccess && errs.some((l) => l.includes(`other/kit/${path}`)), 'loadReviewContract: unreachable per-repo contract repo → throws, the log names the repo it tried');
 
   globalThis.fetch = async () => reply(404, { message: 'Not Found' });
   ok(await loadReviewContract({ cfg: { review: { contractSource: { repo: 'acme/dev-kit', path, ref: 'main' } } }, deps: { tokenFor } }).then(() => false, () => true), 'loadReviewContract: 404 → throws (no baked fallback)');
@@ -518,16 +542,20 @@ const APPROVE_LINE = 'Verdict: no changes required.';
   const appKey = privateKey.export({ type: 'pkcs1', format: 'pem' });
   const realFetch = globalThis.fetch;
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
-  const runPlan = async ({ llmReply, verifyReply }) => {
+  const runPlan = async ({ llmReply, verifyReply, meta = {}, planReview = {} }) => {
     const posted = [];
-    const seen = { llm: [], verify: [] };
+    const seen = { llm: [], verify: [], urls: [] };
     const llm = async (sys, user) => { seen.llm.push(user); return llmReply; };
     const verifyLlm = async (sys, user) => { seen.verify.push({ sys, user }); return verifyReply(sys); };
     globalThis.fetch = async (url, init = {}) => {
       const uu = String(url);
       const m = init.method || 'GET';
-      if (uu.endsWith('/installation')) return reply(200, { id: 1 });
+      seen.urls.push(uu);
+      if (uu.endsWith('/installation')) return uu.includes('/repos/locked/') ? reply(404, { message: 'Not Found' }) : reply(200, { id: 1 });
       if (uu.includes('/access_tokens')) return reply(201, { token: 'tok' });
+      if (/\/repos\/(beta|cfg)\/comp$/.test(uu)) return reply(200, { default_branch: 'main' });
+      const comp = /\/repos\/(beta|cfg)\/comp\/contents\/components\.md\?ref=main$/.exec(uu);
+      if (comp) return reply(200, { sha: 'k', content: Buffer.from(`COMPONENTS-OF-${comp[1]}`).toString('base64') });
       if (uu.includes('/contents/') && m === 'PUT') return reply(201, {});
       if (uu.includes('/contents/')) return reply(404, { message: 'Not Found' });
       if (uu.includes('/pulls/5/reviews') && m === 'POST') { posted.push(JSON.parse(init.body)); return reply(200, { id: 9 }); }
@@ -541,7 +569,7 @@ const APPROVE_LINE = 'Verdict: no changes required.';
       }
       return reply(404, { message: `unexpected ${m} ${uu}` });
     };
-    const pcfg = { ...cfg, stateRepo: 'acme/docs', stateBranch: 'doc-bot/state', clone: { enabled: false }, planReview: {}, repos: { 'on-repo': { review: { enabled: true, mode: 'plan' } } } };
+    const pcfg = { ...cfg, stateRepo: 'acme/docs', stateBranch: 'doc-bot/state', clone: { enabled: false }, planReview, repos: { 'on-repo': { ...meta, review: { enabled: true, mode: 'plan', ...meta.review } } } };
     try {
       const out = await handleReviewGate({ event: 'pull_request', payload: prEv({ headRef: 'plan/x' }), llm, verifyLlm, cfg: pcfg, appId: 1, appKey });
       return { out, posted, seen };
@@ -570,6 +598,20 @@ const APPROVE_LINE = 'Verdict: no changes required.';
   ok(rv2?.event === 'APPROVE' && rv2.body.endsWith(`The call for a human was withdrawn by the check: the decision is recorded in the PR description\n${APPROVE_LINE}`), 'e2e: comment without findings, call not genuine → APPROVE');
   ok(dis.seen.verify.length === 1 && dis.seen.verify[0].user.includes('Owner decision: tariffs stay as they are.') && dis.seen.verify[0].user.includes('PRIOR REVIEW & DISCUSSION'), 'e2e: the human-call check sees the PR description and the thread');
   ok(dis.out.results[0].humanCall === 'dismissed', 'e2e: result records the dismissed human call');
+
+  // components.md comes from the docs repo's own <prefix>COMPONENTS_REPO (rc.componentsRepo), over the instance value.
+  const approveOnly = { llmReply: JSON.stringify({ verdict: 'approve', summary: `OK.\n\n${APPROVE_LINE}`, comments: [] }), verifyReply: () => '{"keep":[],"drop":[]}' };
+  const perRepo = await runPlan({ ...approveOnly, planReview: { componentsRepo: 'cfg/comp' }, meta: { planReview: { componentsRepo: 'beta/comp' } } });
+  ok(perRepo.seen.llm[0]?.includes('COMPONENTS-OF-beta') && !perRepo.seen.urls.some((u) => u.includes('/repos/cfg/comp')), 'e2e plan: components.md fetched from the per-repo COMPONENTS_REPO, not the instance one');
+  const inst = await runPlan({ ...approveOnly, planReview: { componentsRepo: 'cfg/comp' } });
+  ok(inst.seen.llm[0]?.includes('COMPONENTS-OF-cfg'), 'e2e plan: no per-repo value → the instance componentsRepo');
+  const warns = [];
+  const realWarn = console.warn;
+  console.warn = (...a) => warns.push(a.join(' '));
+  const locked = await runPlan({ ...approveOnly, meta: { planReview: { componentsRepo: 'locked/comp' } } });
+  console.warn = realWarn;
+  ok(locked.posted[0]?.event === 'APPROVE' && !locked.seen.llm[0]?.includes('components.md (the map'), 'e2e plan: unreachable components repo → review still posted, no components section');
+  ok(warns.some((w) => w.includes('locked/comp/components.md')), 'e2e plan: the unreachable components repo is logged');
 }
 
 // --- Base-merge re-approval (base-merge.mjs) ---
@@ -690,6 +732,7 @@ const cleanMerge = (over = {}) => ({
       if (u.endsWith('/installation')) return reply(200, { id: 1 });
       if (u.includes('/access_tokens')) return reply(201, { token: 'tok' });
       if (u.includes('/repos/acme/dev-kit/contents/')) return reply(200, { sha: 'c1', content: contract });
+      if (u.includes('/repos/beta/kit/contents/')) return reply(200, { sha: 'c2', content: contract });
       if (u.includes('/contents/') && m === 'PUT') return reply(201, {});
       if (u.includes('/contents/')) return reply(404, { message: 'Not Found' });
       if (u.includes('/pulls/5/reviews') && m === 'POST') { posted.push({ kind: 'review', ...JSON.parse(init.body) }); return reply(200, { id: 9 }); }
@@ -752,6 +795,13 @@ const cleanMerge = (over = {}) => ({
   const nc = await run({ command: true, noContract: true });
   ok(!nc.threw && nc.llmCalls === 0 && !nc.posted.some((p) => p.kind !== 'reaction') && nc.out.result.skipped === 'review.contractSource not configured',
     'e2e contract: contractSource not set → code review skipped with a reason');
+
+  // Per-repo contract repo (<prefix>CONTRACT_REPO): the code review reads the contract from it.
+  const pc = await run({ command: true, repo: { contractRepo: 'beta/kit' } });
+  ok(!pc.threw && pc.out.result.contract === 'beta/kit@main blob=c2', 'e2e contract: per-repo CONTRACT_REPO → contract read from that repo');
+  const pn = await run({ command: true, noContract: true, repo: { contractRepo: 'beta/kit' } });
+  ok(pn.threw && /need repo \+ path; repo beta\/kit/.test(pn.threw.message) && pn.llmCalls === 0,
+    'e2e contract: per-repo repo with no instance path → half-configured → throws naming the repo (as a half-configured config does)');
 
   // LLM unavailable. A fresh PR (no approval yet) → the full review runs and hits the LLM error.
   const fresh = { reviews: [], fx: { commits: {}, compares: {} } };
