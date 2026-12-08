@@ -19,7 +19,7 @@ mirror (`requirements/`), the norm (`spec/`) and the doc bot's code (`bot/`). On
 **Invariants.**
 - **A frozen version is not edited in place.** A substantive change in a frozen `ecosystem/v*/`
   directory (anything other than typos, broken links and `SUPERSEDED` pointers) is a finding: new canon
-  goes into the open delta per the [versioning rule](ecosystem/README.md#versioning-rule).
+  goes into the open delta per the [versioning rule](ecosystem/README.md).
 - **The canon does not contradict itself.** A change that brings back a rejected decision (Redis or a
   broker for application state and queues, a "special" product in billing, access decisions in the
   frontend, raw file bytes over A2A) is a finding with a link to the normative clause in `ecosystem/`.
