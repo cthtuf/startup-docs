@@ -55,8 +55,7 @@ startup-docs                    the method template (this repository)
    - its **version delta** — for example, `ecosystem/v1.1/` with its contours, providers and product names
      (see the [versioning rule](ecosystem/README.md#versioning-rule)); never edit `ecosystem/v1/` itself;
    - **platform plans** in `plans/`;
-   - **`requirements/`** (`requirements/all/`, then per product), with the index in
-     `requirements/README.md`;
+   - **`requirements/`** (`requirements/all/`, then per product);
    - **norm records** in `spec/all/` and per product (see [spec/README.md](spec/README.md));
    - the **bot configuration** (`bot/config.local.json` and repository/organization variables, see
      [`bot/README.md`](bot/README.md)), including `PLATFORM_LOCALE` for the bot's output language;
