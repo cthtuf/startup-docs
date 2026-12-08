@@ -1,4 +1,6 @@
-// Per-repo bot settings from GitHub Actions VARIABLES — the only per-repo source (no repo list anywhere).
+// Per-repo bot settings from GitHub Actions VARIABLES (Forgejo: the same names in bot/settings.json of the state
+// repo) — the only per-repo source (no repo list anywhere). Here only the pure part; the loaders live in the forge
+// providers (forge/github.mjs — variables, forge/forgejo.mjs — the settings file).
 // Every repo of cfg.org is in scope by default; a variable only overrides. Lookup chain per key:
 //   repo variable  →  org variable (visible to that repo)  →  config.json default (applied downstream).
 // A new repo therefore works with zero setup, and an override is a variable edit in GitHub, no commit and
@@ -8,8 +10,6 @@
 // The result keeps the old `cfg.repos[name]` shape ({ branch, narrative, card, review:{enabled,mode,sync,syncApprove,baseMergeApprove,product} })
 // so the downstream consumers (resolveReviewCfg, syncRepoRange) stay untouched. Only keys that are actually
 // SET appear in it, so config.json defaults still apply to the rest.
-
-import { gh } from './core.mjs';
 
 // Variable names are <prefix><SUFFIX>. config.json → vars.prefix (template default DOCS_BOT_); a fork that
 // renames its prefix lists the old one in vars.fallbackPrefixes, so variables already set keep working.
@@ -91,55 +91,17 @@ export function sameOrg(owner, org) {
   return !!owner && !!org && owner.toLowerCase() === org.toLowerCase();
 }
 
-// GET a paginated variables list → { NAME: value }. 404 = none. 401/403 = no access (App permission
-// "Variables: Read" missing or not yet approved) → empty + a warning, so a permission slip degrades to the
-// config defaults instead of stopping the bot org-wide. Anything else (5xx, network) THROWS → the queue
-// redelivers, like every other transient GitHub failure.
-async function listVars(token, path, warnings) {
-  const out = {};
-  for (let page = 1; page <= 10; page++) {
-    let r;
-    try {
-      r = await gh(token, `${path}?per_page=30&page=${page}`);
-    } catch (e) {
-      const status = Number(/-> (\d{3})/.exec(e.message)?.[1]);
-      if (status === 401 || status === 403) {
-        warnings.push(`${path}: ${status} — variables unreadable, using defaults`);
-        return out;
-      }
-      throw e;
-    }
-    const vars = r?.variables || [];
-    for (const v of vars) out[v.name] = v.value;
-    if (vars.length < 30) break;
+// Settings from a file (Forgejo: `bot/settings.json` in the state repo — Actions variables are not something to rely on there).
+// The key names are the variables' names: { "vars": { "<prefix>REVIEW": "true" }, "repos": { "<repo>": { … } } }.
+// vars is the organization layer, repos.<repo> the repo layer; the rest is as with variables (resolveRepoMeta). Broken
+// JSON gives the config defaults and a warning: the file is edited by hand, and a typo must not silence the bot. Pure.
+export function resolveSettingsFile(text, cfg, repoName) {
+  let file;
+  try {
+    file = JSON.parse(text ?? '{}') || {};
+  } catch (e) {
+    return { meta: {}, sources: {}, warnings: [`settings file is not valid JSON (${e.message}) — using defaults`] };
   }
-  return out;
-}
-
-// I/O. Settings for ONE repo: two GitHub calls (repo variables + org variables shared with the repo).
-export async function loadRepoMeta(token, cfg, repoName) {
-  const full = `${cfg.org}/${repoName}`;
-  const warnings = [];
-  const [repoVars, orgVars] = await Promise.all([
-    listVars(token, `/repos/${full}/actions/variables`, warnings),
-    listVars(token, `/repos/${full}/actions/organization-variables`, warnings),
-  ]);
-  const res = resolveRepoMeta({ repoVars, orgVars, prefix: cfg.vars?.prefix || DEFAULT_VAR_PREFIX, fallbackPrefixes: cfg.vars?.fallbackPrefixes });
-  return { ...res, warnings: [...warnings, ...res.warnings] };
-}
-
-// Every non-archived repo of cfg.org the App's installation can see — what reconcile/effective walk now that
-// there is no repo list. The installation is org-wide ("all repositories"), so this is the whole org.
-export async function listOrgRepos(token, cfg) {
-  const names = [];
-  for (let page = 1; page <= 20; page++) {
-    const r = await gh(token, `/installation/repositories?per_page=100&page=${page}`);
-    const repos = r?.repositories || [];
-    for (const x of repos) {
-      if (x.archived || x.disabled || !sameOrg(x.owner?.login, cfg.org)) continue;
-      names.push(x.name);
-    }
-    if (repos.length < 100) break;
-  }
-  return names.sort((a, b) => a.localeCompare(b));
+  const prefix = cfg.vars?.prefix || DEFAULT_VAR_PREFIX;
+  return resolveRepoMeta({ repoVars: file.repos?.[repoName] || {}, orgVars: file.vars || {}, prefix, fallbackPrefixes: cfg.vars?.fallbackPrefixes });
 }

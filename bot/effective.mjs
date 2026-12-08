@@ -2,27 +2,31 @@
 // that replaced the old repo list. Nothing is written anywhere.
 //
 //   GH_TOKEN=<App installation token> node bot/effective.mjs [repo …]
+//   FORGE=forgejo FORGE_URL=… FORGE_TOKEN=… FORGE_WEBHOOK_SECRET=… BOT_LOGIN=… node bot/effective.mjs [repo …]
 //
-// Source tags: repo = repo variable, org = org variable, cfg = config.json default, gh = GitHub default branch.
+// Source tags: repo = repo variable, org = org variable (Forgejo: repos.<repo> / vars of bot/settings.json),
+// cfg = config.json default, gh = the forge's default branch.
 
 import { CONFIG } from './config.mjs';
-import { listOrgRepos, loadRepoMeta, cardEnabled } from './repo-settings.mjs';
+import { cardEnabled } from './repo-settings.mjs';
 import { resolveReviewCfg } from './review.mjs';
+import { createForge } from './forge/index.mjs';
 
 const cfg = CONFIG; // config.json + config.local.json (config.mjs)
-const token = process.env.GH_TOKEN;
-if (!token) {
+const forge = createForge();
+if (forge.kind === 'github' && !process.env.GH_TOKEN) {
   console.error('Set GH_TOKEN (an App installation token: needs Metadata + Variables read).');
   process.exit(1);
 }
+const token = await forge.tokenFor(cfg.stateRepo);
 
 const only = process.argv.slice(2);
-const names = only.length ? only : await listOrgRepos(token, cfg);
+const names = only.length ? only : await forge.listOrgRepos(token, cfg);
 const tag = (sources, key) => sources[key] || 'cfg';
 const rows = [];
 const warnings = [];
 for (const name of names) {
-  const s = await loadRepoMeta(token, cfg, name);
+  const s = await forge.loadRepoMeta(token, cfg, name);
   s.warnings.forEach((w) => warnings.push(`${name}: ${w}`));
   const rc = resolveReviewCfg({ ...cfg, repos: { [name]: s.meta } }, name);
   rows.push([

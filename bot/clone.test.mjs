@@ -1,5 +1,5 @@
 // Live test for clone.mjs — proves the deterministic, authenticated checkout actually works against a
-// real repo, using the SAME auth path as the bot (App installation token via github-app.mjs).
+// real repo, using the SAME auth path as the bot (App installation token via forge/github.mjs).
 //
 // Usage (from docs/ root):
 //   # A) real bot path — mint an installation token from the App private key:
@@ -21,8 +21,7 @@ import { promisify } from 'node:util';
 
 const pexec = promisify(execFile);
 import { cloneRepoAtRef } from './clone.mjs';
-import { installationToken } from './github-app.mjs';
-import { gh, latestSha, defaultBranch } from './core.mjs';
+import { installationToken, gh, latestSha, defaultBranch } from './forge/github.mjs';
 
 const full = process.argv[2] || 'acme/example-lib';
 let wantSha = process.argv[3] || null;

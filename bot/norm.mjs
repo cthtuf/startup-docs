@@ -12,7 +12,7 @@
 // with the record ids of the docs revision, so a stray `@lru_cache("x")` costs nothing. Pure functions, except
 // loadNormSlice (GitHub I/O).
 
-import { fileContent } from './core.mjs';
+import { fileContent } from './forge/github.mjs';
 
 // --- Patterns (mirrored in tools/spec-check/spec_check/labels.py — keep them byte-identical) ---
 export const SPEC_TAG_PATTERN = String.raw`\bspec:[ \t]*([a-z0-9][a-z0-9_-]*/[A-Za-z0-9_.-]+(?:[ \t]*,[ \t]*[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_.-]+)*)`;
@@ -227,8 +227,9 @@ export function renderNormSection(norm) {
 // --- I/O ---
 
 // The binding at the PR head; null when the repo has none. THROWS on a GitHub failure (the caller makes it {error}).
-export async function loadBinding({ token, full, headSha, bindingFile = BINDING_FILE }) {
-  const text = await fileContent(token, full, bindingFile, headSha);
+// read — the forge provider's fileContent (github | forgejo); GitHub by default.
+export async function loadBinding({ token, full, headSha, bindingFile = BINDING_FILE, read = fileContent }) {
+  const text = await read(token, full, bindingFile, headSha);
   if (text == null) return null;
   const binding = parseBinding(text);
   if (!binding) throw new Error(`${bindingFile}: no docs.repo / docs.sha (40 hex) / product / domains`);
@@ -236,14 +237,14 @@ export async function loadBinding({ token, full, headSha, bindingFile = BINDING_
 }
 
 // Records of the bound domains at the pinned SHA, sliced to the touched ids. THROWS on a GitHub failure.
-export async function loadNormSlice({ docsToken, binding, touched, maxBytes }) {
+export async function loadNormSlice({ docsToken, binding, touched, maxBytes, read = fileContent }) {
   const records = [];
   for (const domain of binding.domains) {
     const files = PROFILE_RECORD_FILES[domain];
     if (!files) continue; // a profile the bot does not know: nothing to slice
     for (const [file, kind] of Object.entries(files)) {
       const path = `spec/${binding.product}/${domain}/${file}`;
-      const text = await fileContent(docsToken, binding.docsRepo, path, binding.docsSha);
+      const text = await read(docsToken, binding.docsRepo, path, binding.docsSha);
       if (text == null) continue;
       for (const r of sliceRecords(text)) records.push({ domain, kind, ...r });
     }

@@ -10,7 +10,7 @@ name: spec-map
 #       secrets: inherit            # DOCS_BOT_APP_ID / DOCS_BOT_PRIVATE_KEY, the organization secrets of doc-sync
 #
 # The tools come from the docs revision the service pins (docs.sha): spec-check and the bot's publisher are versioned
-# with the norm they read. The publisher reuses the card path of the doc-bot (core.mjs: branch → PR → merge when the
+# with the norm they read. The publisher reuses the card path of the doc-bot (forge/github.mjs: branch → PR → merge when the
 # App is in the ruleset's bypass list, else the PR waits for a human). For a private docs repository, allow access to
 # its workflows from the organization's repositories (Settings → Actions → Access).
 on:

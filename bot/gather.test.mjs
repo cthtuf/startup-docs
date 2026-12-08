@@ -8,11 +8,8 @@
 import './test-env.mjs'; // template defaults, not the fork's config.local.json
 import { readFile } from 'node:fs/promises';
 import { withRepoClone } from './clone.mjs';
-import { installationToken } from './github-app.mjs';
-import {
-  gh, compare, defaultBranch, latestSha,
-  listCheckoutFiles, gatherBaselineFromCheckout, readChangedFiles,
-} from './core.mjs';
+import { installationToken, gh, compare, defaultBranch, latestSha } from './forge/github.mjs';
+import { listCheckoutFiles, gatherBaselineFromCheckout, readChangedFiles } from './core.mjs';
 
 const full = process.argv[2] || 'acme/example-service';
 let failures = 0;

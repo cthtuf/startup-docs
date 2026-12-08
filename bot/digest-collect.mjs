@@ -1,7 +1,8 @@
 // Digest — collection from GitHub (I/O). One search query for the whole organization instead of walking the repos,
-// then the details of each PR. Only the repos the App is installed in are visible.
+// then the details of each PR. Only the repos the App is installed in are visible. GitHub only: searchMerged is
+// the GitHub provider's listMergedPulls, Forgejo has no digest.
 
-import { gh } from './core.mjs';
+import { gh } from './forge/github.mjs';
 import { searchQuery, splitWindow, extractPlanRefs } from './digest-core.mjs';
 
 const SEARCH_CAP = 1000;

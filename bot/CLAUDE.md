@@ -5,7 +5,9 @@ re-learn the code every session**. Depth and operations are in [`README.md`](./R
 
 ## What it is
 
-An event-driven GitHub bot (Node.js, ESM, **zero-dep** — only `node:*` plus `git`/LLM over HTTP). Three functions:
+An event-driven bot for GitHub or Forgejo (Node.js, ESM, **zero-dep** — only `node:*` plus `git`/LLM over HTTP). The forge is
+chosen by `FORGE=github|forgejo` (unset — GitHub); the differences live only in the `forge/` providers (README → "Forge providers").
+Three functions:
 
 1. **Component cards** — on a `push` to any repo of the organization it regenerates the card block (`cardMarkers`) in its `README.md`
    from the code and opens a `doc-bot/card` PR; with `card.autoMerge` it merges it right away (`mergeCardPR`) and deletes the branch —
@@ -22,7 +24,9 @@ or `kubernetes` (a pod in the cluster, GitHub sends the webhook straight to the 
 
 | file | role | key symbols |
 |---|---|---|
-| `server.mjs` | entry point: HMAC over the exact bytes, routing by `X-GitHub-Event`, SIGTERM → drain | `handleQueueEvent`, `handleMessage`, `handlePush`, `verifySignature`, `pickHeader` |
+| `server.mjs` | entry point: HMAC over the exact bytes, routing by the provider's event header, sweep behind a flag, SIGTERM → drain | `handleQueueEvent`, `handleMessage`, `handleSweepJob`, `processEvent`, `dispatch`, `handlePush`, `pickHeader` |
+| `forge/index.mjs` / `forge/github.mjs` / `forge/forgejo.mjs` / `forge/common.mjs` | forge providers: chosen by `FORGE`; GitHub — the REST/App code (API calls, App token, claims, card PRs); Forgejo — `/api/v1`, `.diff`, `new_position`, statuses, `bot/settings.json`, in-memory lock | `createForge`, `createGithubForge`, `createForgejoForge`, `parseUnifiedDiff`, `verifyHmac`, `isBotUser` |
+| `sweep.mjs` | walk of open PRs without a bot review on head → a synthetic `pull_request` into the queue | `sweepTargets`, `sweepJob`, `runSweep` |
 | `ingest.mjs` | HTTP entry of both runtimes + the process queue (retries, `{at:'dropped'/'dead'}`) | `createRequestHandler`, `createInbox`, `webhookJob` |
 | `redeliver.mjs` | redelivery of App webhooks (`--failed-since` / `--ids`) | `selectFailed`, `selectByIds` |
 | `review.mjs` | the whole PR/plan review path + approval of fork syncs | `reviewGateDecision`, `commandGateDecision`, `handleReviewGate`, `handleReviewCommand`, `reviewOnePull`, `syncApproveOnePull`, `normalizeEvent`, `mapVerdictToGithub`, `escalateFindings`, `verifyHumanCall`, `formatPriorThread`, `applyDeterministic` |
@@ -30,11 +34,10 @@ or `kubernetes` (a pod in the cluster, GitHub sends the webhook straight to the 
 | `norm.mjs` | the norm slice of a code review: `spec-binding.yaml` at head, record ids from the diff's labels, the touched records at the pinned docs SHA — the label patterns `tools/spec-check` mirrors | `parseBinding`, `touchedCandidates`, `sliceRecords`, `selectNorm`, `renderNormSection`, `loadNormSlice` |
 | `publish-map.mjs` | MAP publishing: the last step of `.github/workflows/spec-map.yml` — a service's `spec-check map` output → a `doc-bot/spec-map-<service>` PR in the docs repo (card path) | `publishPlan`, `allowedPath`, `readOut` |
 | `base-merge.mjs` | the "the push only merged the base into the approved head" decision on top of REST (fail-closed) | `baseMergeDecision`, `approvedAnchor`, `walkBaseMerges`, `onlyApprovedLines`, `baseMergeApproveBody` |
-| `core.mjs` | GitHub API + LLM + marker blocks + cards | `makeLlm`, `LlmError`, `llmErrorReason`, `syncRepoRange`, `ensurePR`, `createReview`, `openPullsForSha`, `gatherReuseIndex` |
+| `core.mjs` | LLM + marker blocks + material from the clone + cards (the forge — through the provider) | `makeLlm`, `LlmError`, `llmErrorReason`, `syncRepoRange`, `gatherBaseline`, `gatherReuseIndex` |
 | `repo-settings.mjs` | repo settings from `<vars.prefix>*` variables (+ `vars.fallbackPrefixes`), walking the installation's repos | `resolveRepoMeta`, `loadRepoMeta`, `listOrgRepos`, `cardEnabled`, `isSyncBranch`, `sameOrg` |
 | `effective.mjs` | table of effective settings per repo (read-only) | — |
-| `github-app.mjs` | App JWT (RS256) → installation token | `installationToken` |
-| `clone.mjs` | ephemeral `git clone` at head for grounding | `withRepoClone` |
+| `clone.mjs` | ephemeral `git clone` at head for grounding (URL and auth from the provider); a diff of two SHAs for Forgejo | `withRepoClone`, `diffCommits` |
 | `telemetry.mjs` | OTLP/HTTP JSON spans + logs → Grafana Cloud (Tempo + Loki), no SDK; `console.*` and `fetch` bridges | `span`, `currentSpan`, `flush`, `installConsoleBridge`, `installFetchTracing` |
 | `reconcile.mjs` | card backfill over all repos of the organization (`workflow_dispatch`, `mode=reconcile`) | — |
 | `digest.mjs` / `digest-collect.mjs` / `digest-notify.mjs` | PR digest to Telegram (`digest.yml`) | `collect`, `searchMerged`, `enrichPull`, `sendMessage` |
@@ -43,7 +46,7 @@ or `kubernetes` (a pod in the cluster, GitHub sends the webhook straight to the 
 | `i18n.mjs` / `messages.mjs` | output language `PLATFORM_LOCALE` (en\|ru, default en): the string dictionary, prompt placeholders | `t`, `fillPrompt`, `verdictLines`, `VERDICT_PREFIX`, `resolveLanguage` |
 | `config.mjs` | config loading: `config.json` + the fork's `config.local.json` (deep merge), `org`/`stateRepo` from env, `brand()`, prompt placeholders | `CONFIG`, `loadConfig`, `deepMerge`, `brand`, `cardBlockName`, `promptPlaceholders` |
 | `config.local.example.json` | an example fork file (all instance values); the template has no `config.local.json` | — |
-| `config.test.mjs` / `review.test.mjs` / `repo-settings.test.mjs` / `telemetry.test.mjs` / `ingest.test.mjs` / `redeliver.test.mjs` / `llm.test.mjs` / `i18n.test.mjs` / `digest.test.mjs` / `ac.test.mjs` / `norm.test.mjs` / `req-frontmatter.test.mjs` | **offline** unit tests of the pure logic (`base-merge.mjs` is in `review.test.mjs`); the first import is `test-env.mjs` — tests run on the template defaults | — |
+| `config.test.mjs` / `review.test.mjs` / `repo-settings.test.mjs` / `telemetry.test.mjs` / `ingest.test.mjs` / `redeliver.test.mjs` / `llm.test.mjs` / `i18n.test.mjs` / `digest.test.mjs` / `ac.test.mjs` / `norm.test.mjs` / `req-frontmatter.test.mjs` / `forge.test.mjs` / `sweep.test.mjs` | **offline** unit tests of the pure logic (`base-merge.mjs` is in `review.test.mjs`); the first import is `test-env.mjs` — tests run on the template defaults | — |
 | `config.json` | neutral defaults: thresholds, `review.*` / `card.enabled` / `card.autoMerge`, `ingest.concurrency`, `vars.prefix`, `brand` | — |
 | `*.md` prompts | `prompt.md` (card) / `plan-review-prompt.md` (6 lenses) / `verify-prompt.md` (findings skeptic) / `verify-human-prompt.md` (human-call skeptic) / `template.md` (`template.ru.md` for `ru`) — each is `COPY`'d in the `Dockerfile`; the code-review prompt is `contract.md` from `review.contractSource`, loaded on every review (unset → code review is skipped); instance values are `{{ECOSYSTEM}}`/`{{ORG}}`/`{{PRODUCT}}`… placeholders from the config | — |
 
@@ -81,7 +84,7 @@ flowchart TD
   ING --> IB[("createInbox · process queue")] --> SRV
   SRV --> SIG{"HMAC ok?"}
   SIG -->|"no"| DROP["drop, no retry"]
-  SIG -->|"yes"| EV{"X-GitHub-Event"}
+  SIG -->|"yes"| EV{"event (X-GitHub-Event / X-Forgejo-Event → forge.normalizeEvent)"}
   EV -->|"push"| HP["handlePush → card block"]
   EV -->|"pull_request / workflow_run"| HRG["handleReviewGate"]
   EV -->|"issue_comment"| HRC["handleReviewCommand"]
@@ -145,7 +148,12 @@ flowchart TD
 - **A direct webhook and a YMQ message have one format.** `webhookJob` wraps a direct webhook into the same request JSON
   (base64 body) the gateway produces, so a single `handleMessage` works from there. Do not add a second processing path.
 - **The kubernetes runtime queue is in memory.** A pod restart loses what was not started — it is in the `{at:'dropped'}` log, bring it
-  back with `redeliver.mjs --ids`. Keep the pod's `terminationGracePeriodSeconds` above the longest job (currently 660 s).
+  back with `redeliver.mjs --ids` (GitHub) or wait for the sweep (`sweep.enabled` / `BOT_SWEEP`; Forgejo has no redelivery). Keep the pod's `terminationGracePeriodSeconds` above the longest job (currently 660 s).
+- **The forge only through the provider.** A new API call is a method in `forge/github.mjs` and `forge/forgejo.mjs`
+  with one signature `(token, full, …)` and a GitHub-shaped answer; the core (`review.mjs`, `core.mjs`, `server.mjs`,
+  the `gather*` helpers of the plan gate, AC and norm) builds no URLs and does not know which forge is behind it. The
+  core scenarios run against both providers in `forge.test.mjs`. The bot knows itself by `isBotUser` (`type=Bot` /
+  `[bot]` / `review.botLogin` ← `BOT_LOGIN`, required for Forgejo). `publish-map.mjs` and the digest are GitHub only.
 - **`REVIEW.md` is taken from the BASE branch** — a PR cannot rewrite its own review rules.
 - **Deterministic checks have the last word.** The plan merge gate (plan PRs) and AC coverage (code PRs) are computed
   without the LLM, shown to it as facts and applied by `applyDeterministic` AFTER both skeptics — they cannot be refuted.
@@ -198,7 +206,7 @@ flowchart TD
 human-call check) · `priorThreadBytes`(thread budget, default 24000) · `command` · **`commandMinAssociation`**(default NONE=anyone) ·
 `sync`(default false) · **`syncApprove`**(default true — approve syncs without the LLM) · `syncBranchPrefix` ·
 **`baseMergeApprove`**(default true — approve base merges without the LLM) ·
-`reuseGrep` · budgets `maxFileBytes`/`maxTotalBytes` ·
+`reuseGrep` · budgets `maxFileBytes`/`maxTotalBytes`/`reuseIndexBytes` · **`maxPromptBytes`** (default 600000 — a hard cap on the LLM request body in bytes; above it the reuse index and then the file bodies are dropped) ·
 **`requirements`**(`{enabled:false, repo, path, maxBytes}` — product requirements into the prompt; the product is `<prefix>PRODUCT`, a load failure does not fail the review).
 
 ## Tests / checks
@@ -217,6 +225,8 @@ node bot/i18n.test.mjs                                       # PLATFORM_LOCALE: 
 node bot/ac.test.mjs                                         # AC table, tags, covers, plan merge gate; spec-check pattern parity
 node bot/norm.test.mjs                                       # norm slice, MAP publishing; spec-check label parity
 node bot/req-frontmatter.test.mjs                            # requirement front matter; spec-check parser parity
+node bot/forge.test.mjs                                      # github|forgejo providers, the review core on both (Forgejo fixtures)
+node bot/sweep.test.mjs                                      # sweep of open PRs without a review on head
 ```
 Changing a pure gate/mapping function — **first edit/add a case** in `review.test.mjs`; it catches
 contract regressions without the network.

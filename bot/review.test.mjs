@@ -16,12 +16,18 @@ import {
   VERDICT_LINE, setVerdictLine, effectiveVerdict, isFinding, escalateFindings,
   parseHumanVerifyJson, applyHumanVerifyResult, verifyHumanCall, formatPriorThread,
   handleReviewCommand, LLM_UNAVAILABLE_MARKER, llmUnavailableBody, llmUnavailableNoted, llmFailureIsFinal,
+  fitReviewPrompt, promptBytes, diffOmittedFiles, coverageNote, promptTooLargeBody, PROMPT_TOO_LARGE_MARKER,
   parseRequirementFile, selectActiveRequirements, renderRequirementsSection, requirementsAttr, loadRequirements,
   planGateFindings, planGateSection, acFindings, acSection, applyDeterministic,
 } from './review.mjs';
 import { planGate } from './ac.mjs';
 import { generateKeyPairSync } from 'node:crypto';
-import { extractIntroducedIdentifiers, claimReview, LlmError, llmErrorReason, isTerminalLlmStatus } from './core.mjs';
+import { extractIntroducedIdentifiers, LlmError, llmErrorReason, isTerminalLlmStatus, grepRepo, buildDiffText } from './core.mjs';
+import { claimReview } from './forge/github.mjs';
+import { mkdtempSync, writeFileSync as writeFileSyncT } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync as spawnSyncT } from 'node:child_process';
 import {
   approvedAnchor, changedLines, onlyApprovedLines, walkBaseMerges, baseMergeDecision, baseMergeApproveBody,
 } from './base-merge.mjs';
@@ -647,7 +653,9 @@ const cleanMerge = (over = {}) => ({
 
 // --- LLM errors: classification + the PR comment (plan §3.2) ---
 {
-  ok([401, 402, 403].every(isTerminalLlmStatus) && ![408, 429, 500, 502, 503, 504].some(isTerminalLlmStatus), 'llm: 401/402/403 terminal, 408/429/5xx transient');
+  ok([401, 402, 403, 413].every(isTerminalLlmStatus) && ![408, 429, 500, 502, 503, 504].some(isTerminalLlmStatus), 'llm: 401/402/403/413 terminal, 408/429/5xx transient');
+  const nginx413 = '<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n<center><h1>413 Request Entity Too Large</h1></center>';
+  ok(llmErrorReason(413, nginx413) === '413 Request Entity Too Large', `llm: nginx HTML error page → its <title> (got ${llmErrorReason(413, nginx413)})`);
   const litellm402 = JSON.stringify({ error: { message: 'litellm.APIError: APIError: DeepseekException - Insufficient Balance. Received Model Group=deepseek-v4-pro\nAvailable Model Group Fallbacks=None', type: null, param: null, code: '402' } });
   ok(llmErrorReason(402, litellm402) === '402 Insufficient Balance', `llm: LiteLLM 402 body → «402 Insufficient Balance» (got ${llmErrorReason(402, litellm402)})`);
   ok(!llmErrorReason(401, '{"error":{"message":"Authentication Error, Invalid proxy server token passed. key=sk-abcdef123456"}}').includes('abcdef123456'), 'llm: a key in the error body is masked');
@@ -687,6 +695,7 @@ const cleanMerge = (over = {}) => ({
       if (u.includes('/pulls/5/reviews') && m === 'POST') { posted.push({ kind: 'review', ...JSON.parse(init.body) }); return reply(200, { id: 9 }); }
       if (u.includes('/pulls/5/reviews')) return reply(200, reviews);
       if (u.includes('/issues/5/comments') && m === 'POST') { posted.push({ kind: 'comment', ...JSON.parse(init.body) }); return reply(201, { id: 10 }); }
+      if (u.includes('/issues/comments/1/reactions') && m === 'POST') { posted.push({ kind: 'reaction', ...JSON.parse(init.body) }); return reply(201, {}); }
       if (u.includes('/issues/5/comments')) return reply(200, comments);
       if (u.includes('/pulls/5/comments')) return reply(200, []);
       if (u.includes('/pulls/5/files')) return reply(200, [{ filename: 'src/x.js', status: 'modified', patch: PATCH_H }]);
@@ -741,7 +750,7 @@ const cleanMerge = (over = {}) => ({
   ok(f.prompts.every((p) => !p.includes('PRODUCT REQUIREMENTS')), 'e2e requirements: flag off (default) → no section in the prompt');
   // review.contractSource null (the template default): code review is skipped, nothing posted, no LLM call.
   const nc = await run({ command: true, noContract: true });
-  ok(!nc.threw && nc.llmCalls === 0 && nc.posted.length === 0 && nc.out.result.skipped === 'review.contractSource not configured',
+  ok(!nc.threw && nc.llmCalls === 0 && !nc.posted.some((p) => p.kind !== 'reaction') && nc.out.result.skipped === 'review.contractSource not configured',
     'e2e contract: contractSource not set → code review skipped with a reason');
 
   // LLM unavailable. A fresh PR (no approval yet) → the full review runs and hits the LLM error.
@@ -760,6 +769,15 @@ const cleanMerge = (over = {}) => ({
   ok(mid.threw instanceof LlmError && !mid.posted.length, 'e2e llm: 503 not on the last attempt → throw (queue retries), no comment');
   const cmd402 = await run({ ...fresh, command: true, llm: () => { throw new LlmError('LLM -> 402', { status: 402, terminal: true, reason: '402 Insufficient Balance' }); } });
   ok(!cmd402.threw && cmd402.out.result.outcome === 'llm_unavailable' && cmd402.posted.filter((p) => p.kind === 'comment').length === 1, 'e2e llm: /docs-review hitting 402 → the same comment');
+  ok(cmd402.posted.some((p) => p.kind === 'reaction' && p.content === 'eyes'), 'e2e command: 👀 reaction on the command comment');
+  const e413 = () => { throw new LlmError('LLM -> 413 <html>', { status: 413, terminal: true, reason: '413 Request Entity Too Large' }); };
+  const g413 = await run({ ...fresh, llm: e413 });
+  const c413 = g413.posted.filter((p) => p.kind === 'comment');
+  ok(!g413.threw && c413.length === 1 && c413[0].body.includes('413 Request Entity Too Large'), 'e2e llm: 413 → terminal at once (no retry delays), one comment');
+  const cmdAfter = await run({ ...fresh, command: true, comments: c413.map((x) => ({ user: BOT, body: x.body })), llm: e413 });
+  ok(!cmdAfter.threw && cmdAfter.posted.filter((p) => p.kind === 'comment').length === 1, 'e2e command: after an «LLM unavailable» note on this head the command STILL gets a reply (was silent for hours)');
+  const big = await run({ ...fresh, command: true, repo: { maxPromptBytes: 10 } });
+  ok(!big.threw && big.llmCalls === 0 && big.posted.filter((p) => p.kind === 'comment').some((p) => p.body.includes(PROMPT_TOO_LARGE_MARKER)), 'e2e budget: prompt over review.maxPromptBytes → no LLM call, explicit comment asking a human');
 }
 
 // --- product requirements (docs/requirements/<product>/REQ-n.md) ---
@@ -838,6 +856,38 @@ const cleanMerge = (over = {}) => ({
   globalThis.fetch = async () => reply(500, { message: 'boom' });
   ok(await loadRequirements({ cfg: qcfg, rc: {}, deps: { tokenFor } }).then(() => false, () => true), 'loadRequirements: GitHub 5xx → throws (the review turns it into review.requirements=error)');
   globalThis.fetch = realFetch;
+}
+
+// --- Prompt budget: reuse-index hard cap, fit, coverage note (infra#205: 1.2 MB single-line JSON hit → 413) ---
+{
+  const dir = mkdtempSync(join(tmpdir(), 'grep-'));
+  spawnSyncT('git', ['init', '-q', dir]);
+  writeFileSyncT(join(dir, 'big.json'), `{"x":"${'a'.repeat(200000)} fooHelper ${'b'.repeat(200000)}"}`);
+  writeFileSyncT(join(dir, 'small.js'), 'export const fooHelper = 1;\n');
+  spawnSyncT('git', ['-C', dir, 'add', '.']);
+  const idx = grepRepo(dir, ['fooHelper'], { maxTotalBytes: 2000, maxLineChars: 300 });
+  ok(idx.includes('small.js:1:') && idx.includes('big.json:1:') && idx.length < 1000, `grepRepo: a huge single-line hit is cut at maxLineChars (got ${idx.length} chars)`);
+  const many = grepRepo(dir, ['fooHelper', 'x'], { maxTotalBytes: 200, maxLineChars: 300 });
+  ok(many.length <= 200 + 40, `grepRepo: the total is a hard cap, not checked only before a block (got ${many.length})`);
+
+  const build = ({ checkoutFiles, reuseIndex }) => `diff\n${checkoutFiles}\n${reuseIndex}`;
+  const fits = fitReviewPrompt({ system: 's', maxBytes: 10000, build, checkoutFiles: 'f'.repeat(100), reuseIndex: 'r'.repeat(100) });
+  ok(fits.dropped.length === 0 && fits.user.includes('fff') && fits.user.includes('rrr'), 'fitReviewPrompt: within budget → nothing dropped');
+  const noReuse = fitReviewPrompt({ system: 's', maxBytes: 300, build, checkoutFiles: 'f'.repeat(100), reuseIndex: 'r'.repeat(5000) });
+  ok(noReuse.dropped.join() === 'reuse' && noReuse.user.includes('fff') && !noReuse.user.includes('rrr'), 'fitReviewPrompt: drops the reuse index first');
+  const noFiles = fitReviewPrompt({ system: 's', maxBytes: 300, build, checkoutFiles: 'ф'.repeat(200), reuseIndex: '' });
+  ok(noFiles.dropped.join() === 'reuse,files' && !noFiles.user.includes('ф'), 'fitReviewPrompt: then whole files (bytes, Cyrillic = 2 bytes/char)');
+  const over = fitReviewPrompt({ system: 's'.repeat(1000), maxBytes: 300, build, checkoutFiles: 'f', reuseIndex: 'r' });
+  ok(promptBytes('s'.repeat(1000), over.user) > 300, 'fitReviewPrompt: still over → caller sees it by promptBytes (promptTooLarge path)');
+
+  const files = [{ filename: 'a', status: 'modified', additions: 1, deletions: 0, patch: 'x'.repeat(50) }, { filename: 'b', status: 'added', additions: 1, deletions: 0, patch: 'y'.repeat(500) }, { filename: 'c', status: 'added', additions: 1, deletions: 0, patch: 'z' }];
+  const cut = 120;
+  const omitted = diffOmittedFiles(files, cut);
+  ok(omitted.join() === 'b,c' && buildDiffText(files, cut).includes('xxxxx') && !buildDiffText(files, cut).includes('### c'), `diffOmittedFiles: files not fully in the truncated diff (got ${omitted})`);
+  ok(diffOmittedFiles(files, 1e6).length === 0 && diffOmittedFiles(files, undefined).length === 0, 'diffOmittedFiles: nothing cut → []');
+  ok(coverageNote({}) === '' && coverageNote({ omitted: ['b'] }).includes('`b`') && coverageNote({ dropped: ['reuse'] }).includes('reuse'), 'coverageNote: empty when complete, names omitted files / dropped context');
+  const tl = promptTooLargeBody({ bytes: 900 * 1024, maxBytes: 600 * 1024, headSha: 'h1' });
+  ok(tl.startsWith(PROMPT_TOO_LARGE_MARKER) && tl.includes('900 KB') && tl.includes('/docs-review'), 'promptTooLargeBody: marker + sizes + retry command');
 }
 
 // --- Deterministic checks: plan merge gate (G) and AC coverage, as the review applies them ---

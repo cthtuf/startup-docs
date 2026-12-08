@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "version": "0.1.0",
-  "description": "Event-driven doc-bot: keeps each repo's README (card block) + CLAUDE.md (context block) in sync with code, reviews PRs and plans, sends a PR digest. GitHub App webhook, zero runtime dependencies.",
+  "description": "Event-driven doc-bot: keeps each repo's README (card block) + CLAUDE.md (context block) in sync with code, reviews PRs and plans, sends a PR digest. GitHub App or Forgejo bot user webhook, zero runtime dependencies.",
   "engines": { "node": ">=20" },
   "scripts": {
     "start": "node server.mjs",
@@ -20,6 +20,8 @@
     "test:ingest": "node ingest.test.mjs",
     "test:redeliver": "node redeliver.test.mjs",
     "test:i18n": "node i18n.test.mjs",
+    "test:forge": "node forge.test.mjs",
+    "test:sweep": "node sweep.test.mjs",
     "test:ac": "node ac.test.mjs",
     "test:norm": "node norm.test.mjs",
     "test:req-frontmatter": "node req-frontmatter.test.mjs",

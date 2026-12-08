@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: 22
       - name: Bot syntax
-        run: for f in bot/*.mjs; do node --check "$f"; done
+        run: for f in bot/*.mjs bot/forge/*.mjs; do node --check "$f"; done
       - name: Bot config (config.json + config.local.json, brand guard)
         if: ${{ !cancelled() }}
         run: node bot/config.test.mjs
@@ -53,6 +53,12 @@ jobs:
       - name: Bot language (PLATFORM_LOCALE, ru/en dictionary, prompts)
         if: ${{ !cancelled() }}
         run: node bot/i18n.test.mjs
+      - name: Bot forge providers (github | forgejo, the review core on both)
+        if: ${{ !cancelled() }}
+        run: node bot/forge.test.mjs
+      - name: Bot sweep (open PRs without a review on head)
+        if: ${{ !cancelled() }}
+        run: node bot/sweep.test.mjs
       - name: Bot acceptance criteria and plan merge gate (+ spec-check pattern parity)
         if: ${{ !cancelled() }}
         run: node bot/ac.test.mjs

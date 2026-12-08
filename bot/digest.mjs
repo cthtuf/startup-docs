@@ -9,9 +9,9 @@
 import { readFileSync, appendFileSync } from 'node:fs';
 import { CONFIG } from './config.mjs';
 import { t, fillPrompt } from './i18n.mjs';
-import { gh, makeLlm, fileContent, putFile, ensureBranch } from './core.mjs';
-import { loadRepoMeta } from './repo-settings.mjs';
-import { searchMerged, enrichPull, mapPool, fetchPlanTitles } from './digest-collect.mjs';
+import { makeLlm } from './core.mjs';
+import { createForge } from './forge/index.mjs';
+import { enrichPull, mapPool, fetchPlanTitles } from './digest-collect.mjs';
 import {
   SLICES, slicesFor, sliceLimits, computeWindow, mskDate, mskHourMinute, mskDatesBetween, isoWeekKey, classifyPull, collapseItems,
   buildDigestInput, allowedRefs, parseDigestJson, renderReportMarkdown, renderSliceMarkdown, normalizeState,
@@ -24,7 +24,9 @@ const period = (process.argv.find((a) => a.startsWith('--period=')) || '--period
 const preview = process.env.DIGEST_SEND === 'false';
 const since = process.env.DIGEST_SINCE || null;
 const until = process.env.DIGEST_UNTIL || null;
-const token = process.env.GH_TOKEN;
+// The digest is GitHub only: the Forgejo provider's listMergedPulls throws «not supported».
+const forge = createForge();
+const token = await forge.tokenFor(cfg.stateRepo);
 // A digest is not analytics, it needs no reasoning. Some providers (e.g. DeepSeek via LiteLLM) reason at "high"
 // unless explicitly told not to and do not fit into a 60 s gateway timeout (a run failed with 408
 // "Timeout passed=60.0"). llmParams turns thinking off in both envelopes (the top-level field and
@@ -45,7 +47,7 @@ const prompts = Object.fromEntries(
 if (!['day', 'week'].includes(period)) throw new Error(`digest: unknown period ${period}`);
 
 async function readJson(path) {
-  const raw = await fileContent(token, cfg.stateRepo, path, cfg.stateBranch);
+  const raw = await forge.fileContent(token, cfg.stateRepo, path, cfg.stateBranch);
   return raw ? JSON.parse(raw) : null;
 }
 
@@ -65,11 +67,11 @@ function ecosystemContext() {
 // PRs of the window → report items + card bodies. ids — all PRs found: the next run cuts the overlap by them.
 async function collect(win, skipIds = []) {
   const skip = new Set(skipIds);
-  const hits = (await searchMerged(token, cfg.org, win)).filter((h) => !skip.has(h.id));
+  const hits = (await forge.listMergedPulls(token, cfg.org, win)).filter((h) => !skip.has(h.id));
   const pulls = await mapPool(hits, 8, (h) => enrichPull(token, h, dc.planRepo));
   // The working branch (<prefix>BRANCH) — only for repos from the window: there is no repo list any more, we read their variables.
   const repoNames = [...new Set(pulls.map((p) => p.repo))];
-  const metas = await mapPool(repoNames, 8, async (r) => [r, (await loadRepoMeta(token, cfg, r)).meta]);
+  const metas = await mapPool(repoNames, 8, async (r) => [r, (await forge.loadRepoMeta(token, cfg, r)).meta]);
   const workBranches = Object.fromEntries(metas.filter(([, m]) => m.branch).map(([r, m]) => [r, m.branch]));
   const opts = { cardBranch: cfg.prBranch, workBranches };
   const prs = pulls.filter((p) => classifyPull(p, opts) === 'item');
@@ -108,7 +110,7 @@ const slimItem = (it) => ({
 
 async function reportPath(dir, key, to) {
   const base = `${dc.archiveDir}/${dir}/${key}`;
-  const taken = await fileContent(token, cfg.stateRepo, `${base}.json`, cfg.stateBranch);
+  const taken = await forge.fileContent(token, cfg.stateRepo, `${base}.json`, cfg.stateBranch);
   return taken ? `${base}-${mskHourMinute(to)}` : base;
 }
 
@@ -130,7 +132,7 @@ async function dailyRun(state, now) {
 // Daily reports for the window dates, including repeated ones for the same day (suffix -HHMM for a manual rerun).
 async function dailyPaths(dates) {
   const dir = `${dc.archiveDir}/daily`;
-  const list = (await gh(token, `/repos/${cfg.stateRepo}/contents/${dir}?ref=${encodeURIComponent(cfg.stateBranch)}`)) || [];
+  const list = (await forge.getContents(token, cfg.stateRepo, dir, cfg.stateBranch)) || [];
   return list
     .map((f) => f.name)
     .filter((n) => n.endsWith('.json') && dates.some((d) => n.startsWith(d)))
@@ -189,14 +191,14 @@ if (preview) {
   process.exit(0);
 }
 
-await ensureBranch(token, cfg.stateRepo, cfg.stateBranch, 'main');
+await forge.ensureBranch(token, cfg.stateRepo, cfg.stateBranch, 'main');
 if (res.report) {
   const base = await reportPath(period === 'week' ? 'weekly' : 'daily', res.report.key, res.win.to);
   res.report.path = `${base}.json`;
   const msg = `digest: ${period} ${res.report.key} [skip ci]`;
-  await putFile(token, cfg.stateRepo, cfg.stateBranch, res.report.path, `${JSON.stringify(res.report, null, 2)}\n`, msg);
-  await putFile(token, cfg.stateRepo, cfg.stateBranch, `${base}.md`, renderReportMarkdown(res.report), msg);
+  await forge.putFile(token, cfg.stateRepo, cfg.stateBranch, res.report.path, `${JSON.stringify(res.report, null, 2)}\n`, msg);
+  await forge.putFile(token, cfg.stateRepo, cfg.stateBranch, `${base}.md`, renderReportMarkdown(res.report), msg);
 }
 const next = advanceState(state, { period, to: res.win.to.toISOString(), ids: res.ids, report: res.report });
-await putFile(token, cfg.stateRepo, cfg.stateBranch, statePath, `${JSON.stringify(next, null, 2)}\n`, `digest: state ${period} [skip ci]`);
+await forge.putFile(token, cfg.stateRepo, cfg.stateBranch, statePath, `${JSON.stringify(next, null, 2)}\n`, `digest: state ${period} [skip ci]`);
 writeSummary(res.report ? t('digest.queued', { path: res.report.path, stats: statsLine(res.report.stats) }) : t('digest.noReport'));
