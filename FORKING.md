@@ -96,3 +96,10 @@ Conflicts are resolved **by meaning, file by file** — never with a blanket str
   overlay, glossary tables) → **keep the fork's values, take upstream's new structure** (new sections,
   fields, keys).
 - **Write in the sync PR body how each conflicted file was resolved.**
+
+### Forks with live work
+
+When a fork with live work first syncs this upstream, set `review.strictSince` to the sync merge date in its
+`bot/config.local.json` (e.g. `"review": { "strictSince": "2026-12-08" }`). Plans and code PRs opened before
+that date are not blocked by the plan merge gate, the acceptance-criteria table or AC coverage; the bot posts
+those findings as a note instead (`bot/README.md`, `review.strictSince`).

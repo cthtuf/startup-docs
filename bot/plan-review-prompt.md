@@ -97,6 +97,8 @@ beats a page of minor notes.**
   criterion that is not an observable outcome, or a `Verified by` that names no repo test / `e2e:` case /
   `signal:` → `request_changes` on the line. Judge whether the criteria actually prove the goal and each
   requirement; do not ask for criteria the plan's altitude does not need.
+- **STRICT CHECKS** section present → the PR predates the strict checks (`review.strictSince`): the table is
+  optional for it. A missing, incomplete or old-format table is not a finding (at most a non-blocking suggestion).
 - **PLAN MERGE GATE** is computed by the bot without you (header requirements against the mirror at the base
   branch) and enforced after your verdict. Do not repeat it, do not re-judge it and do not escalate it to a
   human; judge the rest of the plan as if it passed.

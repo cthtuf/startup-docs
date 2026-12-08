@@ -131,6 +131,7 @@ export function resolveReviewCfg(cfg, repoName) {
     syncBranchPrefix: pick('syncBranchPrefix', 'sync/upstream'),
     baseMergeApprove: pick('baseMergeApprove', true), // re-approve a push that only merged the base into an approved head, without an LLM
     product: pick('product', null),            // requirements/<product>/ besides requirements/all/ (<prefix>PRODUCT variable)
+    strictSince: pick('strictSince', null),    // ISO date/datetime: the deterministic checks block only PRs created at or after it; null => always
     botLogin: g.botLogin ?? null,
   };
 }
@@ -453,7 +454,7 @@ function codeownersGlobToRe(pattern) {
   return new RegExp((anchored ? '^' : '(^|/)') + re + (dirAll.endsWith('**') ? '' : '(/|$)'));
 }
 
-export function buildReviewUserMessage({ full, prNumber, baseRef, headSha, reviewMd, requirements, norm = '', acCheck = '', diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription }) {
+export function buildReviewUserMessage({ full, prNumber, baseRef, headSha, reviewMd, requirements, norm = '', acCheck = '', strict = '', diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription }) {
   const overlay = reviewMd
     ? `--- REPO REVIEW.md (overlay; base branch ${baseRef}) ---\n${reviewMd}`
     : '--- REPO REVIEW.md ---\n(none — apply the common contract only)';
@@ -462,7 +463,7 @@ export function buildReviewUserMessage({ full, prNumber, baseRef, headSha, revie
     ? `\n\n--- REUSE INDEX (identifiers this PR INTRODUCES that ALREADY EXIST elsewhere in the repo — inspect for the reuse-over-reinvent lens; each hit is a candidate the PR may be duplicating) ---\n${reuseIndex}`
     : '';
   return `Repository: ${full} (PR #${prNumber}, base ${baseRef}, head ${String(headSha).slice(0, 12)})\n\n` +
-    `${overlay}${renderRequirementsSection(requirements)}${norm}${acCheck}${prDescriptionSection(prDescription)}${priorThreadSection(priorThread)}${reReviewSection(extraContext)}\n\n--- CODE DIFF ---\n${diffText}${files}${reuse}`;
+    `${overlay}${renderRequirementsSection(requirements)}${norm}${strict}${acCheck}${prDescriptionSection(prDescription)}${priorThreadSection(priorThread)}${reReviewSection(extraContext)}\n\n--- CODE DIFF ---\n${diffText}${files}${reuse}`;
 }
 
 // Earlier bot reviews + the human discussion on the PR (gathered on EVERY review) — so a repeat review builds
@@ -648,6 +649,50 @@ export function acSection(ac, repo) {
   return `${head}${rows.join('\n') || '(no rows name this repo)'}\n${result.join('\n')}`;
 }
 
+// --- review.strictSince: forks with live work ---
+// A fork that syncs this upstream already has open plans and code PRs written before the plan merge gate, the AC
+// table and AC coverage existed. With `review.strictSince` set, those checks block only PRs created at or after
+// that moment; an older PR gets the same lines as a non-blocking note, and the LLM is told the AC table is optional.
+// The value is an ISO date (`2026-12-08` = 00:00 UTC) or datetime (`2026-12-08T15:30:00Z`; no offset = UTC).
+const STRICT_SINCE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
+
+// strictSince (config) → epoch ms; null when unset; NaN when it is not an ISO date/datetime. Pure.
+export function parseStrictSince(value) {
+  if (value == null || value === '') return null;
+  const s = String(value).trim();
+  const m = STRICT_SINCE_RE.exec(s);
+  if (!m) return NaN;
+  const iso = s.length === 10 ? `${s}T00:00:00Z` : `${s.replace(' ', 'T')}${m[1] ? '' : 'Z'}`;
+  return Date.parse(iso);
+}
+
+// Is this PR held to the strict checks? Unset → always; an unparsable value or a PR without `created_at` → strict
+// (the checks never relax on bad data; `invalid` lets the caller warn). Pure.
+export function strictnessOf(createdAt, strictSince) {
+  const since = parseStrictSince(strictSince);
+  if (since === null) return { strict: true, since: null };
+  if (Number.isNaN(since)) return { strict: true, since: null, invalid: String(strictSince) };
+  const at = Date.parse(String(createdAt || ''));
+  return { strict: Number.isNaN(at) || at >= since, since: String(strictSince).trim() };
+}
+
+// An older PR: the blocking lines become notes, after one line that says why. Pure.
+export function relaxFindings({ block = [], notes = [] } = {}, strictness = { strict: true }) {
+  if (strictness?.strict !== false || !block.length) return { block, notes };
+  return { block: [], notes: [t('review.strictSincePredates', { since: strictness.since }), ...block, ...notes] };
+}
+
+// The STRICT CHECKS section of both prompts: empty for a strict PR. Pure.
+export function strictSection(strictness, { mode = 'code' } = {}) {
+  if (strictness?.strict !== false) return '';
+  const what = mode === 'plan'
+    ? 'The acceptance-criteria table in section 10 is OPTIONAL for this plan: a missing, incomplete or old-format table is not a finding ' +
+      '(at most a non-blocking suggestion). The PLAN MERGE GATE below is posted as a note, not enforced.'
+    : 'The ACCEPTANCE CRITERIA check below is posted as a note, not enforced: a missing AC tag is not a finding.';
+  return `\n\n--- STRICT CHECKS (review.strictSince ${strictness.since}) ---\nThis PR was created before ${strictness.since}, when the ` +
+    `strict checks started; it was written in the old format and is not blocked retroactively. ${what}`;
+}
+
 // Apply deterministic findings to the final LLM verdict: any `block` line → request_changes (it wins over
 // comment, as in the contract; a human question stays in needs_human_reason). Lines go first in the summary,
 // the verdict line stays last. Pure.
@@ -733,11 +778,11 @@ export function heuristicPlanDocs(text) {
   return add;
 }
 
-export function buildPlanReviewUserMessage({ full, prNumber, baseRef, headSha, kinds = ['plan'], planText, ecoText, changedEcoText, reqText, productRequirements, plansIndex, reviewMd, components, requirements, planGate = '', diffText, extraContext, priorThread, prDescription }) {
+export function buildPlanReviewUserMessage({ full, prNumber, baseRef, headSha, kinds = ['plan'], planText, ecoText, changedEcoText, reqText, productRequirements, plansIndex, reviewMd, components, requirements, planGate = '', strict = '', diffText, extraContext, priorThread, prDescription }) {
   const what = { plan: 'plans (plans/<slug>.md)', ecosystem: 'ecosystem docs (the architecture canon)', requirements: 'product requirements (requirements/<product>/REQ-n.md)' };
   return `Repository: ${full} (DOCS PR #${prNumber}, base ${baseRef}, head ${String(headSha).slice(0, 12)})\n` +
     `DOC KINDS CHANGED: ${kinds.join(', ')} — this PR changes ${kinds.map((k) => what[k]).join(' + ')}. Review the documents' design, not code; apply the sections of the instructions for each kind present.` +
-    `${renderRequirementsSection(requirements)}${planGate}${prDescriptionSection(prDescription)}${priorThreadSection(priorThread)}${reReviewSection(extraContext)}\n\n` +
+    `${renderRequirementsSection(requirements)}${strict}${planGate}${prDescriptionSection(prDescription)}${priorThreadSection(priorThread)}${reReviewSection(extraContext)}\n\n` +
     (reviewMd ? `--- REPO REVIEW.md (this repo's overlay: fork lens, ownership) ---\n${reviewMd}\n\n` : '') +
     (kinds.includes('plan') ? `--- THE PLAN ---\n${planText || '(empty)'}\n\n` : '') +
     (kinds.includes('ecosystem') ? `--- CHANGED ECOSYSTEM DOCS (full text at head) ---\n${changedEcoText || '(removed or unreadable — see the diff)'}\n\n` : '') +
@@ -976,6 +1021,9 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
 
     const diffText = buildDiffText(files, cfg.maxDiffChars);
     const prDescription = prDescriptionOf(pr);
+    // review.strictSince: a PR created before it is not blocked by the deterministic checks (`created_at` of the PR).
+    const strictness = strictnessOf(pr.created_at, rc.strictSince);
+    if (strictness.invalid) console.warn(`docs-bot: review.strictSince "${strictness.invalid}" is not an ISO date/datetime — every PR is held to the strict checks`);
     let system, user, contractSource = null, requirements = null, gates = null, ac = null, norm = null;
     await span('review.material', { 'review.mode': usePlan ? 'plan' : 'code', 'review.doc_kinds': usePlan ? doc.kinds.join(',') : undefined, 'review.files': files.length }, async (sm) => {
       if (usePlan) {
@@ -991,7 +1039,8 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
         system = PLAN_SYSTEM;
         user = buildPlanReviewUserMessage({
           full, prNumber, baseRef, headSha, kinds: doc.kinds, ...material, productRequirements, reviewMd, requirements,
-          planGate: gates ? planGateSection(gates.gates, gates.source) : '', diffText, extraContext, priorThread, prDescription,
+          planGate: gates ? planGateSection(gates.gates, gates.source) : '', strict: strictSection(strictness, { mode: 'plan' }),
+          diffText, extraContext, priorThread, prDescription,
         });
       } else {
         // Contract first: a broken/unreachable one fails the review before the (costly) clone.
@@ -1014,7 +1063,7 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
         contractSource = contract.source;
         user = buildReviewUserMessage({
           full, prNumber, baseRef, headSha, reviewMd, requirements, norm: renderNormSection(norm), acCheck: acSection(ac, full.split('/').pop()),
-          diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription,
+          strict: ac ? strictSection(strictness) : '', diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription,
         });
       }
       sm.setAttributes({
@@ -1023,6 +1072,7 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
         'review.plan_gate': gates ? (gates.gates.some((g) => g.blocked) ? 'blocked' : gates.gates.some((g) => g.missing.length) ? 'exception' : 'pass') : undefined,
         'review.ac': ac ? (ac.error ? 'error' : ac.skipped ? 'skipped' : ac.missing.length || ac.unknown.length ? 'missing' : 'ok') : undefined,
         'review.norm': norm ? (norm.error ? 'error' : String(norm.items.length)) : undefined,
+        'review.strict': strictness.strict,
       });
     });
 
@@ -1052,7 +1102,8 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
       return out;
     });
     // The deterministic checks have the last word: the skeptics above cannot refute them.
-    const parsed = applyDeterministic(judged, usePlan ? planGateFindings(gates?.gates, gates?.source) : acFindings(ac));
+    // An older PR (review.strictSince) gets the same lines as a note.
+    const parsed = applyDeterministic(judged, relaxFindings(usePlan ? planGateFindings(gates?.gates, gates?.source) : acFindings(ac), strictness));
 
     const { verdict, event, comments, conclusion, ambiguous } = mapVerdictToGithub(parsed, rc);
     const { body, mention } = await composeBody({ token, full, baseRef, rc, files, verdict, parsed });
@@ -1070,7 +1121,7 @@ async function reviewOnePullSpanned({ token, llm, verifyLlm, cfg, rc, full, prNu
     return {
       pr: prNumber, mode: usePlan ? 'plan' : 'code', docKinds: usePlan ? doc.kinds : undefined, verdict, llmVerdict: parsed0.verdict, comments: comments.length, ambiguous,
       escalated: !!escalated.escalated, verified: escalated.comments?.length !== verified.comments?.length, humanCall: parsed.humanCall,
-      thread: !!priorThread, reReview: force, checked: !!rc.checkName, contract: contractSource,
+      thread: !!priorThread, reReview: force, checked: !!rc.checkName, contract: contractSource, strict: strictness.strict,
       planGate: gates ? gates.gates.map((g) => ({ path: g.path, blocked: g.blocked, missing: g.missing.map((m) => m.id) })) : undefined,
       ac: ac ? { slug: ac.slug, missing: ac.missing?.map((m) => m.ac), unknown: ac.unknown?.map((u) => u.ref), skipped: ac.skipped, error: ac.error } : undefined,
       norm: norm ? { records: norm.items?.map((r) => `${r.domain}/${r.id}`), omitted: norm.omitted, error: norm.error } : undefined,

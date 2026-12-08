@@ -253,8 +253,18 @@ prompt**; everything else (the `pull_request`/`workflow_run` triggers, guards, d
   without the LLM and after the skeptics; a plan marked `Kind: hotfix-followup` or `Behaviour: undefined — question to
   owner <url>` gets the same line as a note instead. The result is also given to the LLM (`PLAN MERGE GATE`). A GitHub
   failure throws (queue retry): the gate never passes on missing data. Span attribute `review.plan_gate`.
+- **Strict checks since** (`review.strictSince`, see the table below). For a fork that already has open plans and code PRs
+  written in the old format.
 - **Enabling:** variables of the `docs` repo — `<prefix>REVIEW_MODE=plan` (and `<prefix>CARD=false`).
   Material tuning — the global `config.planReview` (`coreDocs`/`maxFileBytes`/`maxTotalBytes`/`componentsPath`).
+
+#### `review.strictSince`
+
+| key | format | default | what it does |
+|---|---|---|---|
+| `review.strictSince` | ISO date `YYYY-MM-DD` (00:00 UTC) or datetime `YYYY-MM-DDTHH:MM[:SS][Z\|±HH:MM]` (no offset = UTC) | `null` — every PR is strict | the deterministic checks block only PRs whose `created_at` is at or after this moment: the plan merge gate, AC coverage on code PRs (norm checks do not block, so nothing changes there). An older PR gets the same lines as a note headed «Strict checks start …; this PR predates them», and the LLM gets a `STRICT CHECKS` section: the AC table in section 10 is optional for that plan. An unparsable value is logged and ignored (every PR strict). Span attribute `review.strict`. |
+
+When a fork with live work first syncs this upstream, set it to the sync merge date (`FORKING.md` § 2).
 
 ### Verdict: fewer needless human calls
 

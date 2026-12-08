@@ -60,6 +60,8 @@ const ru = {
     `Критерии приёмки плана \`${plan}\` без метки в этом репозитории: ${items}. Пометьте проверяющий тест ` +
     `\`ac: ${plan}#AC-n\` или добавьте AC в \`covers\` e2e-кейса (plans/README.md, «Acceptance criteria»).`,
   'review.acUnknown': ({ plan, items }) => `Метки ссылаются на критерии, которых нет в плане \`${plan}\`: ${items}.`,
+  'review.strictSincePredates': ({ since }) =>
+    `Строгие проверки действуют с ${since} (\`review.strictSince\`); этот PR создан раньше — строки ниже не блокируют.`,
 
   // LLM failure reason — goes into the "LLM unavailable" comment.
   'llm.timeout': ({ seconds }) => `таймаут ${seconds} с`,
@@ -154,6 +156,8 @@ const en = {
     `Acceptance criteria of \`${plan}\` with no tag in this repository: ${items}. Tag the test that verifies each one ` +
     `with \`ac: ${plan}#AC-n\`, or add the AC to the e2e case's \`covers\` (plans/README.md, «Acceptance criteria»).`,
   'review.acUnknown': ({ plan, items }) => `Tags point to acceptance criteria that \`${plan}\` does not have: ${items}.`,
+  'review.strictSincePredates': ({ since }) =>
+    `Strict checks start ${since} (\`review.strictSince\`); this PR predates them — the lines below do not block.`,
 
   'llm.timeout': ({ seconds }) => `timeout ${seconds} s`,
   'llm.network': ({ cause }) => `network: ${cause}`,

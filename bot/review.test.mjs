@@ -18,6 +18,7 @@ import {
   handleReviewCommand, LLM_UNAVAILABLE_MARKER, llmUnavailableBody, llmUnavailableNoted, llmFailureIsFinal,
   parseRequirementFile, selectActiveRequirements, renderRequirementsSection, requirementsAttr, loadRequirements,
   planGateFindings, planGateSection, acFindings, acSection, applyDeterministic,
+  parseStrictSince, strictnessOf, relaxFindings, strictSection,
 } from './review.mjs';
 import { planGate } from './ac.mjs';
 import { generateKeyPairSync } from 'node:crypto';
@@ -917,6 +918,43 @@ const cleanMerge = (over = {}) => ({
   ok(um.includes('ACCEPTANCE CRITERIA') && um.indexOf('ACCEPTANCE CRITERIA') < um.indexOf('CODE DIFF'), 'buildReviewUserMessage: the AC section before the diff');
   const pm = buildPlanReviewUserMessage({ full: 'acme/docs', prNumber: 9, baseRef: 'main', headSha: 'h', planText: 'PLAN', planGate: sec, diffText: 'DIFF' });
   ok(pm.includes('PLAN MERGE GATE') && pm.indexOf('PLAN MERGE GATE') < pm.indexOf('THE PLAN'), 'buildPlanReviewUserMessage: the gate section before the plan');
+
+  // review.strictSince: the deterministic checks block only PRs created at or after it.
+  ok(parseStrictSince(null) === null && parseStrictSince('') === null, 'parseStrictSince: unset → null');
+  ok(parseStrictSince('2026-12-08') === Date.UTC(2026, 11, 8), 'parseStrictSince: a date is 00:00 UTC');
+  ok(parseStrictSince('2026-12-08T15:30:00Z') === Date.UTC(2026, 11, 8, 15, 30) && parseStrictSince('2026-12-08T15:30') === Date.UTC(2026, 11, 8, 15, 30),
+    'parseStrictSince: a datetime; without an offset → UTC');
+  ok(parseStrictSince('2026-12-08T18:30:00+03:00') === Date.UTC(2026, 11, 8, 15, 30), 'parseStrictSince: an offset is honoured');
+  ok(Number.isNaN(parseStrictSince('08.12.2026')) && Number.isNaN(parseStrictSince('Dec 8 2026')) && Number.isNaN(parseStrictSince('2026-13-40')),
+    'parseStrictSince: not ISO / impossible date → NaN');
+  ok(strictnessOf('2020-01-01T00:00:00Z', null).strict === true, 'strictnessOf: unset → every PR is strict');
+  ok(strictnessOf('2026-12-07T23:59:59Z', '2026-12-08').strict === false, 'strictnessOf: created before → not strict');
+  ok(strictnessOf('2026-12-08T00:00:00Z', '2026-12-08').strict === true && strictnessOf('2027-01-01T00:00:00Z', '2026-12-08').strict === true,
+    'strictnessOf: created at or after → strict');
+  const bad = strictnessOf('2020-01-01T00:00:00Z', 'yesterday');
+  ok(bad.strict === true && bad.invalid === 'yesterday', 'strictnessOf: an invalid value → strict, flagged for a warning');
+  ok(strictnessOf(undefined, '2026-12-08').strict === true, 'strictnessOf: no created_at → strict');
+
+  const old = strictnessOf('2026-11-01T10:00:00Z', '2026-12-08');
+  ok(relaxFindings(f1, { strict: true }).block.length === 1, 'relaxFindings: a strict PR keeps the block');
+  const r1 = relaxFindings(f1, old);
+  ok(!r1.block.length && r1.notes.length === 2 && r1.notes[0].includes('Strict checks start 2026-12-08') && r1.notes[1] === f1.block[0],
+    'relaxFindings: an older PR → the same lines as notes, after the «strict checks start» line');
+  const a4 = applyDeterministic(approved, r1);
+  ok(a4.verdict === 'approve' && a4.summary.startsWith('Strict checks start') && a4.summary.includes('Plan merge gate'), 'relaxFindings + applyDeterministic: an older plan is not blocked by gate G');
+  const r2 = relaxFindings(fa, old);
+  ok(!r2.block.length && r2.notes.length === 3 && applyDeterministic(approved, r2).verdict === 'approve', 'relaxFindings: AC coverage on an older code PR → notes, no request_changes');
+  ok(relaxFindings(f2, old).notes.length === f2.notes.length, 'relaxFindings: notes only → no extra line');
+
+  ok(strictSection({ strict: true }) === '' && strictSection(undefined) === '', 'strictSection: strict → no section');
+  const ps = strictSection(old, { mode: 'plan' });
+  ok(ps.includes('STRICT CHECKS') && ps.includes('OPTIONAL') && ps.includes('2026-12-08'), 'strictSection plan: the AC table is optional');
+  const pm2 = buildPlanReviewUserMessage({ full: 'acme/docs', prNumber: 9, baseRef: 'main', headSha: 'h', planText: 'PLAN', planGate: sec, strict: ps, diffText: 'DIFF' });
+  ok(pm2.indexOf('STRICT CHECKS') > 0 && pm2.indexOf('STRICT CHECKS') < pm2.indexOf('PLAN MERGE GATE'), 'buildPlanReviewUserMessage: the strict note before the gate');
+  const um2 = buildReviewUserMessage({ full: 'acme/svc', prNumber: 1, baseRef: 'main', headSha: 'h', reviewMd: '', acCheck: as, strict: strictSection(old), diffText: 'DIFF' });
+  ok(um2.indexOf('STRICT CHECKS') > 0 && um2.indexOf('STRICT CHECKS') < um2.indexOf('ACCEPTANCE CRITERIA'), 'buildReviewUserMessage: the strict note before the AC section');
+  ok(resolveReviewCfg({ review: { strictSince: '2026-12-08' } }, 'x').strictSince === '2026-12-08' && resolveReviewCfg({ review: {} }, 'x').strictSince === null,
+    'resolveReviewCfg: strictSince from config.review, null by default');
 }
 
 console.log(`\n${failures ? `FAIL (${failures} failed)` : 'PASS — review logic'}`);

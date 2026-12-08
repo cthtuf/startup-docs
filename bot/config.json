@@ -58,6 +58,7 @@
     "contractSource": null,
     "requirements": { "enabled": false, "repo": null, "path": "requirements", "maxBytes": 24000 },
     "planGate": true,
+    "strictSince": null,
     "acCoverage": { "enabled": true, "plansRepo": null },
     "norm": { "enabled": true, "bindingFile": "spec-binding.yaml", "maxBytes": 16000 }
   },

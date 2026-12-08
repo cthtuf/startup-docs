@@ -164,6 +164,8 @@ without the LLM and returns `request_changes` with the list.
 The two header markers from [Header](#header) turn the block into a note: `Kind: hotfix-followup` (the fix
 already shipped; the plan is checked after the fact) and `Behaviour: undefined — question to owner <url>`.
 
+In a fork with `review.strictSince` set, PRs opened before that date get the gate, the AC table and AC coverage as a note, not a block.
+
 ## What needs an engineer's sign-off
 
 A plan that touches any of the following names it in section 9, and a non-engineer does not merge such a
