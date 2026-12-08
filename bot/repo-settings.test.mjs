@@ -5,7 +5,7 @@
 
 import './test-env.mjs'; // template defaults, not the fork's config.local.json
 import {
-  parseBool, resolveRepoMeta, cardEnabled, isSyncBranch, sameOrg,
+  parseBool, parseRepo, resolveRepoMeta, resolveSettingsFile, cardEnabled, isSyncBranch, sameOrg,
 } from './repo-settings.mjs';
 import { loadRepoMeta, listOrgRepos } from './forge/github.mjs';
 import { resolveReviewCfg } from './review.mjs';
@@ -69,6 +69,33 @@ ok(['', 'maybe', undefined, null].every((v) => parseBool(v) === undefined), 'par
   ok(resolveReviewCfg({ review: {}, repos: { x: resolveRepoMeta({}).meta } }, 'x').product === null, 'resolveReviewCfg: no DOCS_BOT_PRODUCT → product null (requirements/all only)');
   const blank = resolveRepoMeta({ repoVars: { DOCS_BOT_PRODUCT: '  ' } });
   ok(blank.meta.review?.product === undefined && blank.warnings.length === 1, 'resolveRepoMeta: blank DOCS_BOT_PRODUCT ignored with a warning');
+}
+// --- CONTRACT_REPO / COMPONENTS_REPO: per-repo source repos (owner/name only) ---
+ok(['acme/kit', ' acme/kit-2 ', 'a.b/c_d.e'].every((v) => parseRepo(v) === String(v).trim()), 'parseRepo: owner/name (trimmed)');
+ok(['', 'acme', 'acme/', '/kit', 'acme/kit/x', 'https://host/acme/kit', 'acme/kit@main', 'acme/..', 'ac me/kit', undefined].every((v) => parseRepo(v) === undefined),
+  'parseRepo: anything but owner/name → undefined (ignored)');
+{
+  const r = resolveRepoMeta({ repoVars: { X_CONTRACT_REPO: 'beta/kit', X_COMPONENTS_REPO: 'nope' }, orgVars: { X_COMPONENTS_REPO: 'org/kit', X_CONTRACT_REPO: 'org/kit' }, prefix: 'X_' });
+  ok(r.meta.review.contractRepo === 'beta/kit' && r.sources['review.contractRepo'] === 'repo', 'resolveRepoMeta: X_CONTRACT_REPO → review.contractRepo, repo beats org');
+  ok(r.meta.planReview.componentsRepo === 'org/kit' && r.sources['planReview.componentsRepo'] === 'org', 'resolveRepoMeta: invalid repo X_COMPONENTS_REPO ignored → org value');
+  ok(r.warnings.length === 1 && r.warnings[0].includes('X_COMPONENTS_REPO'), 'resolveRepoMeta: one warning for the invalid repo value');
+  const f = resolveSettingsFile(JSON.stringify({ repos: { docs: { DOCS_BOT_CONTRACT_REPO: 'beta/kit', DOCS_BOT_COMPONENTS_REPO: 'beta/kit' } } }), {}, 'docs');
+  ok(f.meta.review.contractRepo === 'beta/kit' && f.meta.planReview.componentsRepo === 'beta/kit', 'resolveSettingsFile (Forgejo): the same names in bot/settings.json');
+}
+// Precedence: per-repo variable > instance env (BOT_CONTRACT_REPO / BOT_COMPONENTS_REPO) > config.json.
+{
+  const { applyInstanceEnv } = await import('./config.mjs');
+  const base = { review: { contractSource: { repo: 'cfg/kit', path: 'c.md', ref: null } }, planReview: { componentsRepo: 'cfg/kit' } };
+  const env = applyInstanceEnv(base, { BOT_CONTRACT_REPO: 'env/kit', BOT_COMPONENTS_REPO: 'env/kit' });
+  const per = resolveRepoMeta({ repoVars: { DOCS_BOT_CONTRACT_REPO: 'beta/kit', DOCS_BOT_COMPONENTS_REPO: 'beta/comp' } }).meta;
+  const none = resolveRepoMeta({}).meta;
+  const rcOf = (c, meta) => resolveReviewCfg({ ...c, repos: { docs: meta } }, 'docs');
+  ok(rcOf(env, per).contractRepo === 'beta/kit' && rcOf(env, per).componentsRepo === 'beta/comp', 'precedence: per-repo variable beats the instance env');
+  ok(rcOf(env, none).contractRepo === 'env/kit' && rcOf(env, none).componentsRepo === 'env/kit', 'precedence: no variable → the instance env');
+  ok(rcOf(base, none).contractRepo === 'cfg/kit' && rcOf(base, none).componentsRepo === 'cfg/kit', 'precedence: no variable, no env → config.json');
+  ok(rcOf({ review: {}, planReview: {} }, none).contractRepo === null && rcOf({ review: {}, planReview: {} }, none).componentsRepo === null, 'precedence: nothing set → null');
+  ok(rcOf(base, per).contractRepo === 'beta/kit' && rcOf({ review: {} }, resolveRepoMeta({ repoVars: { DOCS_BOT_CONTRACT_REPO: 'beta/kit' } }).meta).componentsRepo === null,
+    'precedence: the two keys are independent');
 }
 ok(resolveRepoMeta({ repoVars: { X_REVIEW: 'false' }, prefix: 'X_' }).meta.review.enabled === false, 'resolveRepoMeta: prefix comes from config');
 // vars.fallbackPrefixes: a fork that renamed its prefix keeps the old variables working; repo still beats org.

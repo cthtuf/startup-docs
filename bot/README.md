@@ -547,6 +547,8 @@ so it cannot turn its own review off.
 | `DOCS_BOT_REVIEW_SYNC_APPROVE` | `true`/`false` | `true` | with `…REVIEW_SYNC=false`: approve `sync/upstream-*` PRs without the LLM (`false` — skip) |
 | `DOCS_BOT_REVIEW_BASE_MERGE_APPROVE` | `true`/`false` | `true` | approve without the LLM a push that only merged the base into the approved head (`false` — a full review) |
 | `DOCS_BOT_PRODUCT` | product slug | — | with `review.requirements.enabled`: besides `requirements/all/` read the `requirements/<product>/` requirements |
+| `DOCS_BOT_CONTRACT_REPO` | `owner/name` | `BOT_CONTRACT_REPO`, else `review.contractSource.repo` | the repo the code-review contract is read from (path and ref stay `review.contractSource.path`/`ref`) |
+| `DOCS_BOT_COMPONENTS_REPO` | `owner/name` | `BOT_COMPONENTS_REPO`, else `planReview.componentsRepo` | the repo `components.md` is read from for plan review (path stays `planReview.componentsPath`) |
 | `DOCS_BOT_CARD` | `true`/`false` | `true` | card block sync (`doc-bot/card` PR) |
 | `DOCS_BOT_BRANCH` | branch name | the repo's default branch | the working branch for the card and the digest (only if ≠ the default) |
 | `DOCS_BOT_NARRATIVE` | comma-separated paths | — | ecosystem docs the card flags discrepancies against |
@@ -556,6 +558,12 @@ Separate from these settings is the **`DOCS_BOT_HOME=true`** variable in the rep
 
 - Booleans accept `true/false/on/off/1/0/yes/no`. An unparsable value is ignored with a warning, the decision
   is taken from the next layer.
+- `…CONTRACT_REPO` / `…COMPONENTS_REPO` let one bot instance serve several docs repos, each with its own contract and
+  component map. For them the order is **repo variable → organization variable → instance env (`BOT_CONTRACT_REPO` /
+  `BOT_COMPONENTS_REPO`) → `config.json`**; a value that is not `owner/name` is ignored with a warning. The bot reads
+  the repo with a token for that repo (GitHub: the App must be installed on its owner). No access to the contract
+  repo fails the review like a missing contract (logged with the repo, retried by the queue); no access to the
+  components repo only drops the component map.
 - `401/403` on reading variables (no `Variables: Read` permission) → defaults + a warning, the bot does not stop;
   `5xx`/network → an exception and a queue retry.
 - Every decision is logged as a `{"at":"settings", meta, sources, warnings}` line: `sources` says which

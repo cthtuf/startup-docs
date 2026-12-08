@@ -67,19 +67,22 @@ const VERIFY_HUMAN_SYSTEM = fillPrompt(readFileSync(new URL('./verify-human-prom
 
 // Is a review contract configured at all? review.contractSource null (the template default) = no code review:
 // code PRs are skipped with a logged reason, plan review (its own prompt) still works. Pure.
-export function contractConfigured(cfg) {
+// rc (resolveReviewCfg) carries the repo's effective contract repo (<prefix>CONTRACT_REPO > instance env > config).
+export function contractConfigured(cfg, rc) {
   const c = cfg.review?.contractSource;
-  return !!(c && (c.repo || c.path));
+  return !!(rc?.contractRepo || (c && (c.repo || c.path)));
 }
 
 // Where the review contract lives: review.contractSource {repo, path, ref}; ref null = the repo's default
-// branch. A half-configured source (repo without path) THROWS. Pure, so the config shape is unit-tested.
-export function resolveContractSource(cfg) {
+// branch. The repo may be overridden per docs repo (rc.contractRepo); path and ref stay instance-wide.
+// A half-configured source (repo without path) THROWS. Pure, so the config shape is unit-tested.
+export function resolveContractSource(cfg, rc) {
   const c = cfg.review?.contractSource || {};
-  if (!c.repo || !c.path) {
-    throw new Error('review.contractSource not configured (need repo + path) — cannot load the review contract');
+  const repo = rc?.contractRepo || c.repo;
+  if (!repo || !c.path) {
+    throw new Error(`review.contractSource not configured (need repo + path${repo ? `; repo ${repo}` : ''}) — cannot load the review contract`);
   }
-  return { repo: c.repo, path: c.path, ref: c.ref || null };
+  return { repo, path: c.path, ref: c.ref || null };
 }
 
 // A contract without its output section can't produce a parseable verdict — fail loud here instead of a
@@ -95,15 +98,21 @@ export function checkContract(text, where) {
 // Load the contract for ONE review. THROWS on any failure: the queue redelivers, a persistent
 // break lands in the DLQ — never a review under empty or stale rules. `source` (repo@ref + blob sha) goes into
 // the logged result, so every verdict says which version of the rules produced it. `deps` exists for tests.
-export async function loadReviewContract({ cfg, appId, appKey, forge = createGithubForge({ appId, appKey }), deps = {} }) {
+// A repo the bot can't reach (another owner without the App installed, a typo) throws too — naming the repo it tried.
+export async function loadReviewContract({ cfg, rc, appId, appKey, forge = createGithubForge({ appId, appKey }), deps = {} }) {
   const tokenFor = deps.tokenFor || forge.tokenFor;
-  const src = resolveContractSource(cfg);
-  const token = await tokenFor(src.repo);
-  const ref = src.ref || (await forge.defaultBranch(token, src.repo));
-  const where = `${src.repo}/${src.path}@${ref}`;
-  const r = await forge.getContents(token, src.repo, src.path, ref);
-  const text = r?.content ? Buffer.from(r.content, 'base64').toString('utf8') : null;
-  return { system: fillPrompt(checkContract(text, where)), source: `${src.repo}@${ref} blob=${r?.sha}` };
+  const src = resolveContractSource(cfg, rc);
+  try {
+    const token = await tokenFor(src.repo);
+    const ref = src.ref || (await forge.defaultBranch(token, src.repo));
+    const where = `${src.repo}/${src.path}@${ref}`;
+    const r = await forge.getContents(token, src.repo, src.path, ref);
+    const text = r?.content ? Buffer.from(r.content, 'base64').toString('utf8') : null;
+    return { system: fillPrompt(checkContract(text, where)), source: `${src.repo}@${ref} blob=${r?.sha}` };
+  } catch (e) {
+    console.error(`docs-bot: review contract from ${src.repo}/${src.path} unavailable: ${e.message}`);
+    throw e;
+  }
 }
 
 // Merge global review defaults (config.review) with the per-repo override (cfg.repos[x].review — built from
@@ -129,6 +138,9 @@ export function resolveReviewCfg(cfg, repoName) {
     syncBranchPrefix: pick('syncBranchPrefix', 'sync/upstream'),
     baseMergeApprove: pick('baseMergeApprove', true), // re-approve a push that only merged the base into an approved head, without an LLM
     product: pick('product', null),            // requirements/<product>/ besides requirements/all/ (<prefix>PRODUCT variable)
+    // Source repos, per docs repo: <prefix>CONTRACT_REPO / <prefix>COMPONENTS_REPO > instance env (already in cfg) > config.
+    contractRepo: r.contractRepo ?? g.contractSource?.repo ?? null,
+    componentsRepo: (cfg.repos?.[repoName] || {}).planReview?.componentsRepo ?? cfg.planReview?.componentsRepo ?? null,
     botLogin: g.botLogin ?? null,
   };
 }
@@ -1019,7 +1031,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
   if (rc.mode === 'plan' && !doc.kinds.length) return { pr: prNumber, skipped: 'plan-mode repo, not a docs PR' };
   const usePlan = rc.mode === 'plan';
   // No review contract configured → no code review (nothing to review against); plan review needs none.
-  if (!usePlan && !contractConfigured(cfg)) return { pr: prNumber, skipped: 'review.contractSource not configured' };
+  if (!usePlan && !contractConfigured(cfg, rc)) return { pr: prNumber, skipped: 'review.contractSource not configured' };
 
   // Atomic dedup: the alreadyReviewed read above happens ~100s before this review posts (the LLM call sits
   // between), so two triggers for one head SHA (pull_request + workflow_run) both pass it and BOTH post — the
@@ -1043,7 +1055,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
     await span('review.material', { 'review.mode': usePlan ? 'plan' : 'code', 'review.doc_kinds': usePlan ? doc.kinds.join(',') : undefined, 'review.files': files.length }, async (sm) => {
       if (usePlan) {
         // Ground on the PLAN + the ecosystem it must conform to + components.md (what already exists) — not code.
-        const material = await gatherPlanMaterial({ forge, token, cfg, full, headSha, doc });
+        const material = await gatherPlanMaterial({ forge, token, cfg, rc, full, headSha, doc });
         const reviewMd = await forge.fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
         requirements = doc.kinds.includes('plan') ? await gatherRequirements({ cfg, rc, forge }) : null;
         const productRequirements = doc.products.length ? await gatherProductRequirements({ forge, token, full, baseRef, cfg, doc }) : '';
@@ -1058,7 +1070,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
         });
       } else {
         // Contract first: a broken/unreachable one fails the review before the (costly) clone.
-        const contract = await loadReviewContract({ cfg, forge });
+        const contract = await loadReviewContract({ cfg, rc, forge });
         const reviewMd = await forge.fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
         requirements = await gatherRequirements({ cfg, rc, forge });
         // AC coverage: the merged plan this PR implements (`Implements plans/<slug>.md …` in the body), its rows for this repo.
@@ -1335,8 +1347,9 @@ async function gatherPlanGate({ forge, token, full, baseRef, headSha, cfg, rc, d
 // Doc-review grounding from a clone at head: the changed plans / ecosystem docs / requirements, the ecosystem docs
 // they cite (+ a core set; for an ecosystem edit — the version folder's README/CHANGELOG), and, for an ecosystem or
 // requirement change, an index of the repo's plans. components.md (the "what already exists" map) lives in
-// planReview.componentsRepo → fetched best-effort, so a missing components.md degrades to "no components map".
-async function gatherPlanMaterial({ forge, token, cfg, full, headSha, doc }) {
+// rc.componentsRepo (<prefix>COMPONENTS_REPO > BOT_COMPONENTS_REPO > planReview.componentsRepo) → fetched best-effort,
+// so a missing or unreachable components.md degrades to "no components map" (logged with the repo it tried).
+async function gatherPlanMaterial({ forge, token, cfg, rc, full, headSha, doc }) {
   const p = cfg.planReview || {};
   const coreDocs = p.coreDocs || ['ecosystem/README.md'];
   const budget = { maxFileBytes: p.maxFileBytes ?? 32000, maxTotalBytes: p.maxTotalBytes ?? 400000 };
@@ -1363,7 +1376,7 @@ async function gatherPlanMaterial({ forge, token, cfg, full, headSha, doc }) {
   }
 
   let components = null;
-  const compRepo = p.componentsRepo;
+  const compRepo = rc?.componentsRepo ?? p.componentsRepo;
   const compPath = p.componentsPath || 'components.md';
   const compCap = p.maxComponentsBytes ?? 60000;
   if (compRepo) {
@@ -1372,7 +1385,11 @@ async function gatherPlanMaterial({ forge, token, cfg, full, headSha, doc }) {
       const ref = await forge.defaultBranch(t, compRepo);
       const c = await forge.fileContent(t, compRepo, compPath, ref);
       components = c && c.length > compCap ? `${c.slice(0, compCap)}\n...[truncated]...` : c;
-    } catch { components = null; }
+      if (!c) console.warn(`docs-bot: ${compRepo}/${compPath} not found — plan review of ${full} without a components map`);
+    } catch (e) {
+      console.warn(`docs-bot: ${compRepo}/${compPath} unavailable (${e.message}) — plan review of ${full} without a components map`);
+      components = null;
+    }
   }
   return { ...out, components };
 }

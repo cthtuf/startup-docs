@@ -7,9 +7,18 @@
 // no redeploy. Variables can't be changed by a PR (only repo/org admins), so a PR can't switch off its own
 // review — same reason REVIEW.md is read from the BASE branch.
 //
-// The result keeps the old `cfg.repos[name]` shape ({ branch, narrative, card, review:{enabled,mode,sync,syncApprove,baseMergeApprove,product} })
+// The result keeps the old `cfg.repos[name]` shape ({ branch, narrative, card, review:{enabled,mode,sync,syncApprove,baseMergeApprove,product,
+// contractRepo}, planReview:{componentsRepo} })
 // so the downstream consumers (resolveReviewCfg, syncRepoRange) stay untouched. Only keys that are actually
 // SET appear in it, so config.json defaults still apply to the rest.
+
+// Source repos (one bot instance serving several docs repos, each with its own review contract / components.md):
+//   <prefix>CONTRACT_REPO    `owner/name` of the code-review contract repo (path + ref: review.contractSource, instance-wide)
+//   <prefix>COMPONENTS_REPO  `owner/name` of the repo holding components.md (path: planReview.componentsPath, instance-wide)
+// Precedence for a repo: this variable (repo → org) > the instance env (BOT_CONTRACT_REPO / BOT_COMPONENTS_REPO) >
+// config.json (review.contractSource.repo / planReview.componentsRepo). Anything not `owner/name` is ignored with a
+// warning. The bot reads them with the token it mints for THAT repo: no access → the contract load fails (the review
+// is retried, as with a missing contract), components.md degrades to "no map".
 
 // Variable names are <prefix><SUFFIX>. config.json → vars.prefix (template default DOCS_BOT_); a fork that
 // renames its prefix lists the old one in vars.fallbackPrefixes, so variables already set keep working.
@@ -23,6 +32,8 @@ const KEYS = [
   { suffix: 'REVIEW_SYNC_APPROVE', path: ['review', 'syncApprove'], parse: parseBool },
   { suffix: 'REVIEW_BASE_MERGE_APPROVE', path: ['review', 'baseMergeApprove'], parse: parseBool },
   { suffix: 'PRODUCT', path: ['review', 'product'], parse: parseText },
+  { suffix: 'CONTRACT_REPO', path: ['review', 'contractRepo'], parse: parseRepo },
+  { suffix: 'COMPONENTS_REPO', path: ['planReview', 'componentsRepo'], parse: parseRepo },
   { suffix: 'CARD', path: ['card'], parse: parseBool },
   { suffix: 'BRANCH', path: ['branch'], parse: parseText },
   { suffix: 'NARRATIVE', path: ['narrative'], parse: parseText },
@@ -42,6 +53,12 @@ function parseMode(v) {
 function parseText(v) {
   const s = String(v ?? '').trim();
   return s || undefined;
+}
+// `owner/name` only (no URL, no path, no ref) — the forge APIs take exactly that.
+export function parseRepo(v) {
+  const s = String(v ?? '').trim();
+  const m = /^([A-Za-z0-9][A-Za-z0-9_.-]*)\/([A-Za-z0-9_.-]+)$/.exec(s);
+  return m && m[2] !== '.' && m[2] !== '..' ? s : undefined;
 }
 
 // Pure. repoVars / orgVars: { NAME: value }. Returns the meta object, where each set key came from

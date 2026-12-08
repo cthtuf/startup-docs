@@ -5,7 +5,7 @@
 //   FORGE=forgejo FORGE_URL=… FORGE_TOKEN=… FORGE_WEBHOOK_SECRET=… BOT_LOGIN=… node bot/effective.mjs [repo …]
 //
 // Source tags: repo = repo variable, org = org variable (Forgejo: repos.<repo> / vars of bot/settings.json),
-// cfg = config.json default, gh = the forge's default branch.
+// cfg = config.json default (or the instance env), gh = the forge's default branch.
 
 import { CONFIG } from './config.mjs';
 import { cardEnabled } from './repo-settings.mjs';
@@ -39,10 +39,12 @@ for (const name of names) {
     `${cardEnabled(cfg, s.meta)} (${tag(s.sources, 'card')})`,
     s.meta.branch ? `${s.meta.branch} (repo)` : '— (gh)',
     s.meta.narrative ? 'yes' : '—',
+    `${rc.contractRepo || '—'} (${tag(s.sources, 'review.contractRepo')})`,
+    `${rc.componentsRepo || '—'} (${tag(s.sources, 'planReview.componentsRepo')})`,
   ]);
 }
 
-const head = ['repo', 'review', 'mode', 'review sync', 'sync approve', 'base-merge approve', 'card', 'branch', 'narrative'];
+const head = ['repo', 'review', 'mode', 'review sync', 'sync approve', 'base-merge approve', 'card', 'branch', 'narrative', 'contract repo', 'components repo'];
 const width = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
 const line = (r) => '| ' + r.map((c, i) => c.padEnd(width[i])).join(' | ') + ' |';
 console.log(line(head));
