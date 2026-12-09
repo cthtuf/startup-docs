@@ -1039,7 +1039,7 @@ async function baseMergeApprove({ forge, token, cfg, rc, full, prNumber, headSha
 }
 
 // One span per reviewed PR; the result (skip reason / verdict) lands on it, so a trace answers "why no review".
-function reviewOnePull(args) {
+export function reviewOnePull(args) {
   const attrs = { 'github.repo': args.full, 'github.pr': args.prNumber, 'git.sha': args.headSha, 'review.force': !!args.force };
   return span('review.pull', attrs, async (s) => {
     const out = await reviewOnePullSpanned(args).catch((e) => llmUnavailable(e, args));

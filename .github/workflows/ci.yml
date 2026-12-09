@@ -71,6 +71,9 @@ jobs:
       - name: Bot reviewer tools
         if: ${{ !cancelled() }}
         run: node bot/tools.test.mjs
+      - name: Bot review eval harness
+        if: ${{ !cancelled() }}
+        run: node bot/eval.test.mjs
       - name: Bot requirement front matter (+ spec-check parser parity)
         if: ${{ !cancelled() }}
         run: node bot/req-frontmatter.test.mjs
