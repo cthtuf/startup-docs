@@ -33,6 +33,7 @@ const KEYS = [
   { suffix: 'REVIEW_BASE_MERGE_APPROVE', path: ['review', 'baseMergeApprove'], parse: parseBool },
   { suffix: 'PRODUCT', path: ['review', 'product'], parse: parseText },
   { suffix: 'CONTRACT_REPO', path: ['review', 'contractRepo'], parse: parseRepo },
+  { suffix: 'REQUIREMENTS_REPO', path: ['review', 'requirementsRepo'], parse: parseRepo },
   { suffix: 'COMPONENTS_REPO', path: ['planReview', 'componentsRepo'], parse: parseRepo },
   { suffix: 'CARD', path: ['card'], parse: parseBool },
   { suffix: 'BRANCH', path: ['branch'], parse: parseText },

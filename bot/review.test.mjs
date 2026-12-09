@@ -995,6 +995,12 @@ const cleanMerge = (over = {}) => ({
   ok(noProd.items.map((x) => x.id).join(',') === 'REQ-2', 'loadRequirements: product dir missing (404) → all/ only');
   seen.length = 0;
   ok(await loadRequirements({ cfg: { review: { requirements: { ...qcfg.review.requirements, enabled: false } } }, rc: {}, deps: { tokenFor } }) === null && !seen.length, 'loadRequirements: flag off → null, no GitHub calls');
+  // rc.requirementsRepo (<prefix>REQUIREMENTS_REPO) beats review.requirements.repo: the product's own docs repo.
+  seen.length = 0;
+  const other = await loadRequirements({ cfg: { review: { requirements: { ...qcfg.review.requirements, repo: 'acme/elsewhere' } } }, rc: { product: 'alpha', requirementsRepo: 'acme/docs' }, deps: { tokenFor } });
+  ok(other.items.map((x) => x.id).join(',') === 'REQ-30,REQ-2' && seen.every((x) => x.path.startsWith('/repos/acme/docs') && x.auth === 'Bearer tok:acme/docs'), 'loadRequirements: rc.requirementsRepo overrides review.requirements.repo (reads and token)');
+  seen.length = 0;
+  ok(await loadRequirements({ cfg: { review: { requirements: { ...qcfg.review.requirements, enabled: false } } }, rc: { requirementsRepo: 'acme/docs' }, deps: { tokenFor } }) === null && !seen.length, 'loadRequirements: rc.requirementsRepo does not switch the flag on');
   globalThis.fetch = async () => reply(500, { message: 'boom' });
   ok(await loadRequirements({ cfg: qcfg, rc: {}, deps: { tokenFor } }).then(() => false, () => true), 'loadRequirements: GitHub 5xx → throws (the review turns it into review.requirements=error)');
   globalThis.fetch = realFetch;
