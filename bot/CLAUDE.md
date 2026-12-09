@@ -31,8 +31,7 @@ or `kubernetes` (a pod in the cluster, GitHub sends the webhook straight to the 
 | `redeliver.mjs` | redelivery of App webhooks (`--failed-since` / `--ids`) | `selectFailed`, `selectByIds` |
 | `review.mjs` | the whole PR/docs review path (plans, ecosystem, requirements, spec) + approval of fork syncs | `reviewGateDecision`, `commandGateDecision`, `handleReviewGate`, `handleReviewCommand`, `reviewOnePull`, `syncApproveOnePull`, `normalizeEvent`, `mapVerdictToGithub`, `escalateFindings`, `verifyHumanCall`, `formatPriorThread`, `applyDeterministic`, `docKindsOf`, `specBasisCheck` |
 | `ac.mjs` | plan header, the acceptance-criteria table, test tags and e2e `covers`, the plan merge gate, AC coverage of a checkout — the patterns `tools/spec-check` mirrors | `parsePlanHeader`, `parseAcTable`, `planGate`, `acCoverage`, `planRefOf`, `scanAcTags` |
-| `norm.mjs` | the norm slice of a code review: `spec-binding.yaml` at head, record ids from the diff's labels, the touched records at the pinned docs SHA — the label patterns `tools/spec-check` mirrors | `parseBinding`, `touchedCandidates`, `sliceRecords`, `selectNorm`, `renderNormSection`, `loadNormSlice` |
-| `publish-map.mjs` | MAP publishing: the last step of `.github/workflows/spec-map.yml` — a service's `spec-check map` output → a `doc-bot/spec-map-<service>` PR in the docs repo (card path) | `publishPlan`, `allowedPath`, `readOut` |
+| `norm.mjs` | the norm slice of a code review: `spec-binding.yaml` at head, record ids from the diff's labels, the touched records at the pinned docs SHA — the label patterns `tools/spec-check` mirrors; skips the generated `spec/MAP.<domain>.md` / `spec/matrix.json` (`GENERATED_PATTERN`) | `parseBinding`, `touchedCandidates`, `sliceRecords`, `selectNorm`, `renderNormSection`, `loadNormSlice` |
 | `base-merge.mjs` | the "the push only merged the base into the approved head" decision on top of REST (fail-closed) | `baseMergeDecision`, `approvedAnchor`, `walkBaseMerges`, `onlyApprovedLines`, `baseMergeApproveBody` |
 | `core.mjs` | LLM + marker blocks + material from the clone + cards (the forge — through the provider) | `makeLlm`, `LlmError`, `llmErrorReason`, `syncRepoRange`, `gatherBaseline`, `gatherReuseIndex` |
 | `repo-settings.mjs` | repo settings from `<vars.prefix>*` variables (+ `vars.fallbackPrefixes`), walking the installation's repos | `resolveRepoMeta`, `loadRepoMeta`, `listOrgRepos`, `cardEnabled`, `isSyncBranch`, `sameOrg` |
@@ -66,7 +65,7 @@ offline tests; **I/O functions** only orchestrate them and talk to the network.
   `applyHumanVerifyResult`, `formatPriorThread`, `priorThreadSection`,
   `ownersForPaths`, `isPlanPR`, `buildReviewUserMessage`, `heuristicPlanDocs`, `syncApproveBody`,
   `parseRequirementFile`, `selectActiveRequirements`, `renderRequirementsSection`, `planGateFindings`, `acFindings`,
-  `applyDeterministic`, `docKindsOf`, `buildPlanReviewUserMessage`, `specRecordsOf`, `specBasisCheck`, `specBasisSection`, `namedTexts`; everything in `ac.mjs` except `scanAcTags` (tests — `ac.test.mjs`); everything in `norm.mjs` except `loadBinding`/`loadNormSlice` and the pure part of `publish-map.mjs` (tests — `norm.test.mjs`).
+  `applyDeterministic`, `docKindsOf`, `buildPlanReviewUserMessage`, `specRecordsOf`, `specBasisCheck`, `specBasisSection`, `namedTexts`; everything in `ac.mjs` except `scanAcTags` (tests — `ac.test.mjs`); everything in `norm.mjs` except `loadBinding`/`loadNormSlice` (tests — `norm.test.mjs`).
 - I/O (throw on **transient** failures → the queue retries; terminal conditions → `{ignored}`/`{skipped}`):
   `handleReviewGate`, `handleReviewCommand`, `reviewOnePull`, `syncApproveOnePull`, `handlePush`, `syncRepoRange`.
 
@@ -153,7 +152,8 @@ flowchart TD
   with one signature `(token, full, …)` and a GitHub-shaped answer; the core (`review.mjs`, `core.mjs`, `server.mjs`,
   the `gather*` helpers of the plan gate, AC and norm) builds no URLs and does not know which forge is behind it. The
   core scenarios run against both providers in `forge.test.mjs`. The bot knows itself by `isBotUser` (`type=Bot` /
-  `[bot]` / `review.botLogin` ← `BOT_LOGIN`, required for Forgejo). `publish-map.mjs` and the digest are GitHub only.
+  `[bot]` / `review.botLogin` ← `BOT_LOGIN`, required for Forgejo). The digest is GitHub only. The bot writes nothing for a
+  service's MAP or matrix: they live in the service repo and CI only verifies them (spec/README.md § MAP and matrix).
 - **`REVIEW.md` is taken from the BASE branch** — a PR cannot rewrite its own review rules.
 - **Deterministic checks have the last word.** The plan merge gate (plan PRs) and AC coverage (code PRs) are computed
   without the LLM, shown to it as facts and applied by `applyDeterministic` AFTER both skeptics — they cannot be refuted.
@@ -174,7 +174,7 @@ flowchart TD
 - **The review LLM is a reasoning model** (`REVIEW_LLM_MODEL`, e.g. DeepSeek-v4-pro), `stream:true`,
   `temperature` is omitted. Run LiteLLM with `drop_params:true`.
 - **The `docs` repo: `<prefix>CARD=false`** (no card) + `<prefix>REVIEW_MODE=plan` (reviews only docs PRs — `docKindsOf`: plans,
-  `ecosystem/`, `requirements/`, `spec/` without the generated MAP/matrix; the review command on any other PR gets a `review.notDocsPr` comment).
+  `ecosystem/`, `requirements/`, `spec/` without legacy MAP/matrix copies; the review command on any other PR gets a `review.notDocsPr` comment).
 - **Telemetry does not change control flow.** `span()` rethrows the error as is; an export failure is written to
   the raw `console` and does not fail the message. `flush()` goes BEFORE the trigger answer (after the answer the container is frozen).
   Wrap a new review step in `span('review.<step>', …)`; HTTP calls and `console.*` land in the trace by themselves.
@@ -224,7 +224,7 @@ node bot/redeliver.test.mjs                                  # choosing deliveri
 node bot/llm.test.mjs                                        # makeLlm: stream, timeout, LlmError class
 node bot/i18n.test.mjs                                       # PLATFORM_LOCALE: dictionary, prompts, en/ru verdict lines
 node bot/ac.test.mjs                                         # AC table, tags, covers, plan merge gate; spec-check pattern parity
-node bot/norm.test.mjs                                       # norm slice, MAP publishing; spec-check label parity
+node bot/norm.test.mjs                                       # norm slice; spec-check label parity
 node bot/req-frontmatter.test.mjs                            # requirement front matter; spec-check parser parity
 node bot/forge.test.mjs                                      # github|forgejo providers, the review core on both (Forgejo fixtures)
 node bot/sweep.test.mjs                                      # sweep of open PRs without a review on head

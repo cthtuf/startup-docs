@@ -19,8 +19,8 @@ otherwise the product slug, as in `requirements/`. The domain directory is named
 
 Each file of a domain is a YAML list of records, in block style: every record starts with a `- id: <id>` line at
 column 0 (the bot slices records by that line). A profile may also define **vocabulary** files (lists of names that
-records refer to); they have no lifecycle and no `basis`. Generated files sit next to them: `MAP.<service>.md` in
-the domain directory and `matrix.<service>.json` in the product directory (§ MAP publishing).
+records refer to); they have no lifecycle and no `basis`. Nothing generated lives here: a service's MAP and matrix
+describe its code and sit in the service repository (§ MAP and matrix).
 
 ## Common fields
 
@@ -88,7 +88,7 @@ docs:
   repo: <org>/<docs-repo>           # this repository (or the product's fork of it)
   sha: <40-character commit SHA>    # the docs revision the service is checked against
 product: <product>                  # spec/<product>/
-service: <service>                  # optional; names the published MAP (default: the repository name)
+service: <service>                  # optional; names the service in its MAP and matrix (default: the directory name)
 paths:
   code: [<dir>, …]                  # where code labels are read
   tests: [<dir>, …]                 # where test labels are read; a path under both counts as tests
@@ -134,7 +134,9 @@ the docs revision it pins (`pip install <docs checkout>/tools/spec-check`).
 | `spec-check check --service <svc> --docs <docs>` | service CI, `dev-gate` | the norm at the pinned SHA + the binding + the labels: every active record in scope is bound (a label, or what its profile accepts instead: a param, `enforced_by`) or has a deviation with its task, and is tested as its profile requires |
 | `spec-check scan --service <svc> --docs <docs>` | local | the labels found |
 | `spec-check matrix --service <svc> --docs <docs> [--format json] [--strict]` | service CI | REQ → norm records → tests → e2e cases (`covers`); an active REQ with an empty row is «not verified» |
-| `spec-check map --service <svc> --docs <docs> --out <dir>` | service CI | the MAP and the matrix at their docs paths (below) |
+| `spec-check map --service <svc> --docs <docs> --write` | developer, pre-commit hook | writes the MAP and the matrix into the service (below) |
+| `spec-check map --service <svc> --docs <docs> --check` | service CI | the MAP and the matrix in the service are byte-equal to a regeneration |
+| `spec-check hook [--service <dir>] [<file> …]` | pre-commit | `map --write` with the pinned spec-check when the commit touches bound paths; fails if anything changed |
 | `spec-check impact --service <svc> --docs <docs> --base <ref>` | `dev-implement`, `dev-self-review` | records a diff touches, their dependents, surfaces and tests; under `watch`, changed unlabelled functions and changed lines of other files that name no record |
 | `spec-check golden --service <svc> --docs <docs> [--update]` | local (calc) | runs the service's golden test |
 | `spec-check ac --docs <docs> --plan <slug> [--repo n=p …]` | `dev-gate` | a plan's acceptance criteria against tags ([plans/README.md](../plans/README.md)) |
@@ -142,22 +144,71 @@ the docs revision it pins (`pip install <docs checkout>/tools/spec-check`).
 `check` and the other service commands refuse a docs checkout at another commit than `docs.sha` (exit 2);
 `--allow-sha-mismatch` turns that into a warning for a local run. One line per finding, exit code 1 on any finding.
 
-## MAP publishing
+## MAP and matrix
 
 The MAP is generated, never written: the profile's view of the norm and the binding (for `calc`: the quantity
 graph, quantity × surface, implementations and params, deviations with their tests, probes, principles) plus the
-domain's rows of the verification matrix. Each service publishes its own:
+domain's rows of the verification matrix. Both describe a service's code, so they live in the **service
+repository**, next to `spec-binding.yaml`:
 
-    spec/<product>/<domain>/MAP.<service>.md     one per bound domain
-    spec/<product>/matrix.<service>.json         REQ → records → tests → e2e of the whole service
+    spec/MAP.<domain>.md      one per bound domain
+    spec/matrix.json          REQ → records → tests → e2e of the whole service
 
-A service calls the reusable workflow [`.github/workflows/spec-map.yml`](../.github/workflows/spec-map.yml) of
-its docs repository on pushes to its default branch. The workflow checks out the docs at the pinned SHA, runs
-`spec-check map`, and the doc-bot's publisher (`bot/publish-map.mjs`, the card path) commits the files to the
-docs default branch through a `doc-bot/spec-map-<service>` PR, merged right away when the App may. The text
-depends only on the pinned revision and the source, so an unchanged MAP publishes nothing. Nobody edits these
-files; `product-monitor` reads the matrices for «requirements without verification».
+Nobody edits them by hand, and nothing writes them from CI. The roles:
+
+- **The developer** (`dev-implement`, `dev-bugfix-*`, `dev-hotfix`) regenerates both in the same PR as the code
+  (`spec-check map --write`), a hotfix included. The text depends only on the pinned revision, the binding and the
+  source, so a change that touches no label, binding or test leaves them as they are.
+- **The pre-commit hook** saves a CI run: it regenerates the files when the commit touches `spec-binding.yaml`,
+  `paths.code`, `paths.tests`, a domain's `watch` or the files themselves, and fails the commit if they changed, so
+  the developer adds them. A service enables it in `.pre-commit-config.yaml`:
+
+  ```yaml
+  repos:
+    - repo: https://github.com/<org>/<docs-repo>
+      rev: <tag or SHA of the docs repo>
+      hooks:
+        - id: spec-map
+          # args: [--service, <dir>]   # when spec-binding.yaml is not at the repository root
+  ```
+
+  Without the pre-commit framework, a plain `.git/hooks/pre-commit` does the same with `spec-check` on the `PATH`
+  (`pip install <docs clone>/tools/spec-check`); it reads the staged files itself and, unlike pre-commit, which stashes
+  unstaged edits, renders the working tree:
+
+  ```sh
+  #!/bin/sh
+  exec spec-check hook
+  ```
+
+  The hook runs the spec-check **of the pinned docs revision**, the one CI runs, so both render the same bytes. It
+  needs a clone of the docs repository: `$SPEC_DOCS_DIR`, else `../<docs repo name>` next to the service clone; it
+  checks the pinned commit out once per SHA under `${XDG_CACHE_HOME:-~/.cache}/spec-check` (`$SPEC_CHECK_CACHE`).
+  No clone, no pinned commit, or a pinned spec-check older than `map --write` — a message and a skip: CI is the
+  guarantee.
+- **CI only verifies.** The service calls the reusable workflow
+  [`.github/workflows/spec-check.yml`](../.github/workflows/spec-check.yml) of its docs repository on its PRs:
+  `spec-check check`, then `spec-check map --check` (the files are byte-equal to a regeneration), and, opt-in,
+  `spec-check golden`. It reads the docs at `docs.sha`, read-only, with a read-only deploy key of the docs repository
+  held as an organization secret and passed as the workflow secret `docs-ssh-key`:
+
+  ```yaml
+  jobs:
+    spec-check:
+      uses: <org>/<docs-repo>/.github/workflows/spec-check.yml@main
+      secrets:
+        docs-ssh-key: ${{ secrets.<DOCS_REPO>_READ_KEY }}
+      # with: { service-path: <dir>, golden: true, golden-setup: "pip install -e '.[test]'" }
+  ```
+
+- **The reviewer** (the bot and the human) only checks: a hand edit of a MAP or a matrix is a finding.
+
+A binding without `service:` names the service after the directory of `spec-binding.yaml`; the workflow checks the
+service out into a directory named after the repository, as a clone is. Set `service:` to be independent of it.
+Readers outside the service (`product-monitor`'s «requirements without verification») take the matrices from the
+service repositories whose `spec-binding.yaml` names this docs repository in `docs.repo`.
 
 ## What stays in the service repository
 
-Only the binding (`spec-binding.yaml`), the labels on code and tests, the probes and the reference (golden) set.
+Only the binding (`spec-binding.yaml`), the labels on code and tests, the probes, the reference (golden) set and the
+generated `spec/MAP.<domain>.md` and `spec/matrix.json`.

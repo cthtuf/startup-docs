@@ -1,13 +1,10 @@
-// Offline tests of norm.mjs (the norm slice of a code review) and publish-map.mjs (MAP publishing) — and that
+// Offline tests of norm.mjs (the norm slice of a code review) — and that
 // tools/spec-check mirrors the label patterns and the profiles' record files.
 //
 //   node bot/norm.test.mjs
 import './test-env.mjs'; // template defaults, not the fork's config.local.json
-import { existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
 import * as N from './norm.mjs';
-import { allowedPath, mapBranch, publishPlan, publishPr, readOut } from './publish-map.mjs';
 import { buildReviewUserMessage } from './review.mjs';
 
 const {
@@ -95,26 +92,23 @@ ok(renderNormSection({ binding, items: [], omitted: 0 }).includes('no record of 
 const msg = buildReviewUserMessage({ full: 'o/r', prNumber: 1, baseRef: 'main', headSha: 'abc', reviewMd: '', requirements: null, norm: section, diffText: 'D' });
 ok(msg.includes('--- NORM (touched records) ---') && msg.indexOf('--- NORM') < msg.indexOf('--- CODE DIFF ---'), 'buildReviewUserMessage: the NORM section precedes the diff');
 
-// --- MAP publishing ---
-ok(allowedPath('spec/shop/calc/MAP.svc.md', 'svc') && allowedPath('spec/shop/matrix.svc.json', 'svc'), 'allowedPath: the MAP of a domain and the matrix of the product');
-ok(!allowedPath('spec/shop/calc/MAP.other.md', 'svc') && !allowedPath('spec/shop/calc/quantities.yaml', 'svc') && !allowedPath('requirements/shop/REQ-1.md', 'svc'), 'allowedPath: never the norm, another service or outside spec/');
-const local = new Map([['spec/shop/calc/MAP.svc.md', 'new'], ['spec/shop/matrix.svc.json', '{}'], ['spec/shop/calc/quantities.yaml', 'x']]);
-const remote = new Map([['spec/shop/calc/MAP.svc.md', 'old'], ['spec/shop/matrix.svc.json', '{}']]);
-const plan = publishPlan({ local, remote, service: 'svc' });
-ok(eq(plan, { changed: ['spec/shop/calc/MAP.svc.md'], refused: ['spec/shop/calc/quantities.yaml'] }), 'publishPlan: only changed files of this service; the rest refused');
-ok(mapBranch('svc') === 'doc-bot/spec-map-svc' && publishPr({ service: 'svc', source: 'o/svc@abc', changed: plan.changed }).body.includes('`spec/shop/calc/MAP.svc.md`'), 'publishPr / mapBranch');
-const dir = mkdtempSync(join(tmpdir(), 'map-'));
-try {
-  for (const [p, t] of local) { mkdirSync(dirname(join(dir, p)), { recursive: true }); writeFileSync(join(dir, p), t); }
-  ok(eq([...readOut(dir).keys()].sort(), [...local.keys()].sort()), 'readOut: docs-relative paths of spec-check map --out');
-} finally { rmSync(dir, { recursive: true, force: true }); }
+// --- Generated MAP and matrix (in the service repo) are not labels ---
+{
+  const files = [
+    { filename: 'spec/MAP.calc.md', status: 'modified', patch: '@@ -1 +1 @@\n-x\n+| `rate` | @calc("rate") | spec: calc/net |' },
+    { filename: 'spec/matrix.json', status: 'modified', patch: '@@ -1 +1 @@\n-x\n+"spec: calc/P1"' },
+  ];
+  ok(touchedCandidates({ files }).size === 0, 'touchedCandidates: the generated spec/MAP.<domain>.md and spec/matrix.json name no record');
+  const g = new RegExp(N.GENERATED_PATTERN);
+  ok(g.test('spec/MAP.calc.md') && g.test('spec/matrix.json') && !g.test('spec/notes.md') && !g.test('app/spec/matrix.json'), 'GENERATED_PATTERN: only the two generated shapes at the service root');
+}
 
 // --- The spec-check mirror uses the same patterns, byte for byte ---
 const py = new URL('../tools/spec-check/spec_check/labels.py', import.meta.url);
 const model = new URL('../tools/spec-check/spec_check/model.py', import.meta.url);
 if (existsSync(py) && existsSync(model)) {
   const src = readFileSync(py, 'utf8');
-  const names = ['SPEC_TAG_PATTERN', 'LABEL_CALL_PATTERN', 'QUOTED_ID_PATTERN', 'BINDING_FILE'];
+  const names = ['SPEC_TAG_PATTERN', 'LABEL_CALL_PATTERN', 'QUOTED_ID_PATTERN', 'BINDING_FILE', 'GENERATED_PATTERN'];
   const pyValue = (n) => (new RegExp(`^${n} = r?"(.*)"$`, 'm').exec(src) || [])[1]?.replace(/\\"/g, '"');
   const drift = names.filter((n) => pyValue(n) !== N[n]);
   ok(!drift.length, `spec-check mirrors the label patterns of norm.mjs${drift.length ? ` (drift: ${drift.join(', ')})` : ''}`);
@@ -129,5 +123,5 @@ if (existsSync(py) && existsSync(model)) {
   ok(false, 'tools/spec-check/spec_check/labels.py and model.py exist');
 }
 
-console.log(`\n${failures ? `FAIL (${failures} failed)` : 'PASS — norm slice and MAP publishing'}`);
+console.log(`\n${failures ? `FAIL (${failures} failed)` : 'PASS — norm slice'}`);
 process.exit(failures ? 1 : 0);

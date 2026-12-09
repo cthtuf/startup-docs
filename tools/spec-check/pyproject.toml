@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spec-check"
-version = "0.2.0"
+version = "0.3.0"
 description = "Checks norm records in spec/ against the requirements mirror and plans, services against the norm (labels, binding, matrix, MAP), and plan acceptance criteria against tests."
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6"]

@@ -85,7 +85,7 @@ def impact(service: Service, lines: dict[str, set[int]]) -> Impact:
     owner = {n: c.domain for c in service.contexts for n in (*c.plugin.DECORATORS, *c.plugin.MARKERS)}
     for path, changed in sorted(lines.items()):
         file = root / path
-        if not file.is_file():
+        if not file.is_file() or lab.is_generated(path):
             continue
         text = file.read_text(encoding="utf-8", errors="replace")
         if path == lab.BINDING_FILE:

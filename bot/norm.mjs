@@ -19,6 +19,9 @@ export const SPEC_TAG_PATTERN = String.raw`\bspec:[ \t]*([a-z0-9][a-z0-9_-]*/[A-
 export const LABEL_CALL_PATTERN = String.raw`(?:@(?:[A-Za-z_][A-Za-z0-9_]*\.)*|\.mark\.)([A-Za-z_][A-Za-z0-9_]*)\(([^)]*)`;
 export const QUOTED_ID_PATTERN = String.raw`["']([A-Za-z0-9_.-]+)["']`;
 export const BINDING_FILE = 'spec-binding.yaml';
+// The MAP and the matrix the service generates (spec/README.md § MAP and matrix): they quote record ids, not labels.
+export const GENERATED_PATTERN = String.raw`^spec/(?:MAP\.[a-z0-9][a-z0-9_-]*\.md|matrix\.json)$`;
+const GENERATED = new RegExp(GENERATED_PATTERN);
 // Record files of each profile (tools/spec-check/spec_check/model.py PROFILES — the vocabularies are not records).
 export const PROFILE_RECORD_FILES = {
   calc: { 'principles.yaml': 'principle', 'quantities.yaml': 'quantity' },
@@ -154,7 +157,7 @@ export function bindingKeys(fileText, lineNumbers) {
 export function touchedCandidates({ files, readText = () => null }) {
   const ids = new Set();
   for (const f of files || []) {
-    if (f.status === 'removed') continue;
+    if (f.status === 'removed' || GENERATED.test(f.filename)) continue;
     const lines = hunkLines(f.patch);
     for (const id of candidateIds(lines.map((l) => l.text).join('\n'))) ids.add(id);
     const changed = lines.filter((l) => l.added).map((l) => l.n);

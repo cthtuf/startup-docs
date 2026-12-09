@@ -17,7 +17,7 @@ live in forks.
 | [`plans/`](plans/) | The plan review gate: format, required sections, [example](plans/example-add-agent-capability.md) | forks write their own plans |
 | [`requirements/`](requirements/) | A mirror of active product requirements (`REQ-n`), changed only through a `req: …` PR | forks |
 | [`spec/`](spec/) | Norm records: what a requirement means for the system, by domain and profile; each cites its basis | format and profiles — upstream; records — forks |
-| [`tools/`](tools/) | `spec-check`: checks norm records (`norm`), a service against the norm of its pinned docs revision (`check`, `matrix`, `map`, `impact`), a plan's acceptance criteria against the tags in its repositories (`ac`) | upstream |
+| [`tools/`](tools/) | `spec-check`: checks norm records (`norm`), a service against the norm of its pinned docs revision (`check`, `matrix`, `map`, `impact`), and the `spec-map` pre-commit hook that keeps a service's MAP and matrix in its repository (`hook`), a plan's acceptance criteria against the tags in its repositories (`ac`) | upstream |
 | [`i18n/`](i18n/) | Translation glossary rules | a fork adds its own terms |
 | [`bot/`](bot/) | Doc bot: component cards, PR and plan review, digest | upstream |
 | [`REVIEW.md`](REVIEW.md) | Review overlay for the documentation repository | a fork refines it |

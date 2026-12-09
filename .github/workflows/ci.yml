@@ -62,7 +62,7 @@ jobs:
       - name: Bot acceptance criteria and plan merge gate (+ spec-check pattern parity)
         if: ${{ !cancelled() }}
         run: node bot/ac.test.mjs
-      - name: Bot norm slice and MAP publishing (+ spec-check label parity)
+      - name: Bot norm slice (+ spec-check label parity)
         if: ${{ !cancelled() }}
         run: node bot/norm.test.mjs
       - name: Bot requirement front matter (+ spec-check parser parity)

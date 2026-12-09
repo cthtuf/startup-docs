@@ -1,0 +1,20 @@
+# Only for the pre-commit framework (.pre-commit-hooks.yaml): it installs a hook repository from its root. The package
+# is tools/spec-check — its own pyproject.toml is the one services and CI install; keep name, dependencies and
+# packages in step (tools/spec-check/tests/test_hook_packaging.py checks it).
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spec-check"
+version = "0.3.0"
+description = "spec-check, packaged from the repository root for the pre-commit hook (tools/spec-check is the source)."
+requires-python = ">=3.11"
+dependencies = ["PyYAML>=6"]
+
+[project.scripts]
+spec-check = "spec_check.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "tools/spec-check" }
+packages = ["spec_check", "spec_check.profiles"]

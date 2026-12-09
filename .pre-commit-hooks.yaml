@@ -1,0 +1,17 @@
+# pre-commit hooks of this docs repository, used from a SERVICE repository (spec/README.md § MAP and matrix):
+#
+#   repos:
+#     - repo: https://github.com/<org>/<docs-repo>
+#       rev: <tag or SHA>
+#       hooks:
+#         - id: spec-map
+#
+# The hook runs the spec-check of the docs revision the binding pins (docs.sha), so `rev` only selects the launcher.
+- id: spec-map
+  name: spec-check MAP and matrix
+  description: Regenerate spec/MAP.<domain>.md and spec/matrix.json when the commit touches bound paths; fail if they changed.
+  entry: spec-check hook
+  language: python
+  pass_filenames: true
+  require_serial: true
+  stages: [pre-commit]

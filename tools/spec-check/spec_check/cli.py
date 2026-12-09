@@ -96,17 +96,26 @@ def _cmd_map(args: argparse.Namespace) -> int:
     if service is None:
         return code
     files = mapdoc.outputs(service, [Path(p) for p in args.e2e or []])
-    if not args.out:
-        for path, text in files.items():
-            if path.endswith(".md"):
-                print(text)
+    root = service.binding.root
+    if args.check:
+        stale = mapdoc.diff(root, files)
+        for path in stale:
+            print(f"{path}: {'stale' if path in files else 'not generated (no such domain)'}: run `spec-check map --write`")
+        return 1 if stale else 0
+    if args.write:
+        for path in mapdoc.write(root, files):
+            print(path)
         return 0
     for path, text in files.items():
-        target = Path(args.out) / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
-        print(path)
+        if path.endswith(".md"):
+            print(text)
     return 0
+
+
+def _cmd_hook(args: argparse.Namespace) -> int:
+    from . import hook
+
+    return hook.run(Path(args.service), args.files, docs=args.docs)
 
 
 def _cmd_impact(args: argparse.Namespace) -> int:
@@ -134,7 +143,7 @@ def _cmd_golden(args: argparse.Namespace) -> int:
 def _service_args(p: argparse.ArgumentParser, docs_required: bool = True) -> None:
     p.add_argument("--service", default=".", help="service repository root (holds spec-binding.yaml)")
     p.add_argument("--docs", required=docs_required, help="docs repository checkout at the pinned docs.sha")
-    p.add_argument("--name", help="service name in published file names (default: binding 'service', else the directory name)")
+    p.add_argument("--name", help="service name in the MAP and the matrix (default: binding 'service', else the directory name)")
     p.add_argument("--allow-sha-mismatch", action="store_true", help="local run: accept a docs checkout at another revision (warns)")
 
 
@@ -191,11 +200,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strict", action="store_true", help="exit 1 when an active REQ is not verified")
     p.set_defaults(func=_cmd_matrix)
 
-    p = sub.add_parser("map", help="the service's MAP per domain and its matrix JSON, at their docs paths")
+    p = sub.add_parser("map", help="the service's MAP per domain and its matrix JSON, at their service paths (spec/)")
     _service_args(p)
-    p.add_argument("--out", help="write the files under this directory (docs layout); default: print the MAPs")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--write", action="store_true", help="write spec/MAP.<domain>.md and spec/matrix.json into the service")
+    mode.add_argument("--check", action="store_true", help="exit 1 when the files in the service differ from a regeneration")
     p.add_argument("--e2e", action="append", metavar="PATH", help="another checkout holding e2e/cases/ (repeatable)")
     p.set_defaults(func=_cmd_map)
+
+    p = sub.add_parser("hook", help="pre-commit: regenerate the MAP and the matrix when the commit touches bound paths")
+    p.add_argument("--service", default=".", help="service root (holds spec-binding.yaml), relative to the repository root")
+    p.add_argument("--docs", help="docs repository clone (default: $SPEC_DOCS_DIR, else ../<docs repo name>)")
+    p.add_argument("files", nargs="*", help="changed files, repository-relative (default: the staged files)")
+    p.set_defaults(func=_cmd_hook)
 
     p = sub.add_parser("impact", help="norm records a diff touches, their dependents, surfaces and tests")
     _service_args(p)

@@ -666,13 +666,39 @@ def test_map_shows_graph_surfaces_deviations_probes_and_matrix(tmp_path: Path) -
     assert "## Verification matrix" in text and "| REQ-2 | active | `shop/calc/net` |" in text
 
 
-def test_map_writes_the_docs_layout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_map_writes_into_the_service_and_check_compares_bytes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     svc, docs = setup(tmp_path)
-    out = tmp_path / "out"
+    args = ["map", "--service", str(svc), "--docs", str(docs)]
 
-    assert main(["map", "--service", str(svc), "--docs", str(docs), "--out", str(out)]) == 0
-    assert capsys.readouterr().out.split() == ["spec/shop/calc/MAP.svc.md", "spec/shop/matrix.svc.json"]
-    assert json.loads((out / "spec/shop/matrix.svc.json").read_text())["docs"]["repo"] == "acme/docs"
+    assert main([*args, "--check"]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "spec/MAP.calc.md: stale: run `spec-check map --write`", "spec/matrix.json: stale: run `spec-check map --write`"]
+    assert main([*args, "--write"]) == 0
+    assert capsys.readouterr().out.split() == ["spec/MAP.calc.md", "spec/matrix.json"]
+    assert json.loads((svc / "spec/matrix.json").read_text())["docs"]["repo"] == "acme/docs"
+    assert main([*args, "--check"]) == 0 and main([*args, "--write"]) == 0
+    assert capsys.readouterr().out == ""
+
+    (svc / "spec/MAP.calc.md").write_text((svc / "spec/MAP.calc.md").read_text() + "hand edit\n", encoding="utf-8")
+    (svc / "spec/MAP.access.md").write_text("old domain\n", encoding="utf-8")
+    assert main([*args, "--check"]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "spec/MAP.access.md: not generated (no such domain): run `spec-check map --write`",
+        "spec/MAP.calc.md: stale: run `spec-check map --write`"]
+    assert main([*args, "--write"]) == 0 and not (svc / "spec/MAP.access.md").exists()
+    assert main([*args, "--check"]) == 0
+
+
+def test_generated_files_are_not_labels(tmp_path: Path) -> None:
+    svc, docs = setup(tmp_path, binding=TESTED, test=RATE_TEST)
+    (svc / "spec").mkdir()
+    (svc / "spec/MAP.calc.md").write_text("# spec: calc/net\n", encoding="utf-8")
+    b = yaml.safe_load((svc / "spec-binding.yaml").read_text())
+    b["paths"]["code"] = ["app", "spec"]
+    (svc / "spec-binding.yaml").write_text(yaml.safe_dump(b, sort_keys=False), encoding="utf-8")
+
+    service = open_service(svc, docs)[0]
+    assert not [m for c in service.contexts for m in c.labels if m.path.startswith("spec/")]
 
 
 # --- Impact ------------------------------------------------------------------------------------------------------
@@ -753,3 +779,62 @@ def test_shipped_example_passes_the_norm_check(capsys: pytest.CaptureFixture[str
     repo = Path(__file__).resolve().parents[3]
 
     assert main(["norm", "--docs", str(repo)]) == 0, capsys.readouterr().out
+
+
+# --- The pre-commit hook -----------------------------------------------------------------------------------------
+
+
+def hooked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **docs_extra: str) -> Path:
+    """A service repo next to its docs clone (`../docs`, the binding's `acme/docs`), everything staged."""
+    docs, svc = tmp_path / "docs", tmp_path / "svc"
+    sha = make_docs(docs, **docs_extra)
+    make_service(svc, sha)
+    git(svc, "init", "-q")
+    git(svc, "add", "-A")
+    monkeypatch.setenv("SPEC_CHECK_CACHE", str(tmp_path / "cache"))
+    monkeypatch.delenv("SPEC_DOCS_DIR", raising=False)
+    monkeypatch.chdir(svc)
+    return svc
+
+
+def test_hook_regenerates_and_fails_once_then_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    svc = hooked(tmp_path, monkeypatch)
+
+    assert main(["hook"]) == 1
+    assert "regenerated spec/MAP.calc.md, spec/matrix.json" in capsys.readouterr().err
+    assert (svc / "spec/MAP.calc.md").is_file() and (svc / "spec/matrix.json").is_file()
+    assert main(["hook"]) == 0
+    assert main(["map", "--service", str(svc), "--docs", str(tmp_path / "docs"), "--check"]) == 0
+
+
+def test_hook_ignores_files_outside_bound_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc = hooked(tmp_path, monkeypatch)
+
+    assert main(["hook", "README.md", "docs/notes.md"]) == 0
+    assert not (svc / "spec").exists()
+    assert main(["hook", "app/overview.py"]) == 1
+
+
+def test_hook_skips_without_the_docs_clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    svc = hooked(tmp_path, monkeypatch)
+    monkeypatch.setenv("SPEC_DOCS_DIR", str(tmp_path / "nowhere"))
+
+    assert main(["hook", "spec-binding.yaml"]) == 0
+    assert "no clone of acme/docs" in capsys.readouterr().err and not (svc / "spec").exists()
+
+
+def test_hook_skips_when_the_pinned_spec_check_predates_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    old_cli = "import argparse\np = argparse.ArgumentParser()\np.add_argument('cmd')\np.parse_args()\n"
+    svc = hooked(tmp_path, monkeypatch, **{"tools/spec-check/spec_check/__init__.py": "", "tools/spec-check/spec_check/cli.py": old_cli})
+
+    assert main(["hook", "app/overview.py"]) == 0
+    assert "predates `map --write`" in capsys.readouterr().err and not (svc / "spec").exists()
+
+
+def test_hook_relevant_paths() -> None:
+    from spec_check.hook import relevant
+
+    code, tests = ("app",), ("tests",)
+    assert relevant("app/x.py", code, tests, []) and relevant("tests/t.py", code, tests, [])
+    assert relevant("spec-binding.yaml", code, tests, []) and relevant("spec/matrix.json", code, tests, [])
+    assert relevant("conf/rates.yaml", code, tests, ["conf/"]) and not relevant("application.py", code, tests, [])

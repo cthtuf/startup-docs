@@ -25,7 +25,6 @@
   "maxDiffChars": 60000,
   "skip": { "maxChangedFiles": 60, "maxDiffLines": 3000 },
   "card": { "enabled": true, "autoMerge": true, "mergeMethod": "merge" },
-  "specMap": { "autoMerge": true },
   "vars": { "prefix": "DOCS_BOT_", "fallbackPrefixes": [] },
   "ingest": { "concurrency": 6, "maxQueued": 200, "retryDelaysMs": [60000, 300000], "maxReceiveCount": 5 },
   "sweep": { "enabled": false, "intervalMs": 900000 },
