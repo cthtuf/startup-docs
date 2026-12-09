@@ -8,6 +8,7 @@ from types import ModuleType
 from typing import Any
 
 from . import labels as lab
+from . import surfaces
 from .binding import Binding, head_sha, load_binding
 from .load import Docs
 from .model import Finding, Record
@@ -81,6 +82,7 @@ def open_service(service_root: Path, docs_root: Path, *, name: str | None = None
         return None, findings, [f"spec/{binding.product}: no such product in the docs checkout"]
     norms, load_findings = domains(docs, binding.product)
     findings += load_findings
+    findings += surfaces.check_binding(service_root, binding.product, binding.surfaces, docs)
     contexts = []
     plugins = {d: PLUGINS.get(d) for d in binding.domains}
     decorators = {n for p in plugins.values() if p for n in p.DECORATORS}

@@ -26,6 +26,7 @@ title: Billing refusal is informative
 status: active            # proposed | active | superseded | deprecated
 domain: Billing & limits
 products: [all]
+surfaces: [chat, widget]  # optional: spec/all/surfaces.yaml + spec/<product>/surfaces.yaml; none = every surface
 owner: <name>
 source: <link to the tracker record>
 decisions: [<link to the decision log record>]
@@ -45,6 +46,11 @@ same parser and test it on the same fixtures.
 
 `id`, `title`, `status` and `domain` are required. Only `status: active` is binding: the bot and tools
 skip other statuses. The body is the wording (`MUST`) verbatim from the tracker and the rationale (`Why`).
+
+`surfaces` names the product surfaces the requirement binds (the vocabulary in `spec/`, see
+[spec/README.md](../spec/README.md#layout)); `spec-check norm` rejects an unknown one. On a code review the bot
+loads only the requirements of the surfaces the pull request touches plus those naming none — so a requirement about
+one screen does not crowd the review of another. Leave it out when the requirement binds the whole product.
 
 The bot takes files from `requirements/all/` and from `requirements/<product>/`, where `<product>` is set
 by a variable of the repository under review. Without the variable only `all/` is read. Loading

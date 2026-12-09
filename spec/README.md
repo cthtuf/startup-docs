@@ -17,6 +17,13 @@ otherwise the product slug, as in `requirements/`. The domain directory is named
 - [`access`](profiles/access.md) — access rules: who can or cannot do what, on which resource, under which condition.
 [`example/`](example/) is the template's sample product; it binds nothing.
 
+**Surfaces** — the places a person meets the product (a chat, a widget, a screen, an MCP host) — are a vocabulary
+of the product, not of a domain: `spec/all/surfaces.yaml` for the platform's, `spec/<product>/surfaces.yaml` for the
+product's own (a list of `{id, name}`, optional `description`; a product sees both, an id is unique across them). A
+requirement names the surfaces it binds (`surfaces:` in its front matter, `requirements/README.md`), and a service
+maps its paths to them in its binding (§ Service binding), so the review bot loads only the requirements of the
+surfaces a pull request touches. A domain vocabulary of the same name (`calc/surfaces.yaml`) stays the domain's.
+
 Each file of a domain is a YAML list of records, in block style: every record starts with a `- id: <id>` line at
 column 0 (the bot slices records by that line). A profile may also define **vocabulary** files (lists of names that
 records refer to); they have no lifecycle and no `basis`. Nothing generated lives here: a service's MAP and matrix
@@ -95,7 +102,14 @@ paths:
 domains:
   <domain>:                         # one block per domain the service implements = the profile's name
     …                               # the profile's binding (profiles/<profile>.md § Binding)
+surfaces:                           # optional: which surfaces the service's paths serve (§ Layout)
+  <surface>: [<path or glob>, …]    # CODEOWNERS-style: `src/chat/` is the subtree, `src/**/*.tsx` a glob
 ```
+
+- **`surfaces`** maps the service's paths to product surfaces for the review bot: a PR's surfaces are those its
+  changed files fall under; test paths (`paths.tests`) are neutral. A changed file no surface claims → the bot keeps
+  every requirement, so an incomplete map never narrows a review. `spec-check check` verifies each surface is in the
+  vocabulary and each path matches a file. A service with no norm domain may bind surfaces only (no `domains`).
 
 - **Block style** for `docs`, `product`, `service` and `domains`: the bot reads these keys without a YAML parser.
 - **`docs.sha` moves only in an implementing PR.** A PR that implements a changed norm bumps `docs.sha` to the

@@ -1,0 +1,80 @@
+"""Product surfaces: the vocabulary (spec/all + spec/<product>), requirements' `surfaces`, the binding's surface map."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+
+from spec_check import surfaces
+from spec_check.load import Docs
+from spec_check.service import open_service
+
+from test_service import BINDING, make_docs, make_service, setup, write
+
+PLATFORM = "- id: chat\n  name: Chat\n- id: widget\n  name: Widget\n"
+PRODUCT = "- id: overview\n  name: Overview\n"
+
+
+def docs_with(tmp_path: Path, **files: str) -> Docs:
+    write(tmp_path, files)
+    return Docs(tmp_path)
+
+
+def test_product_sees_platform_and_own_surfaces(tmp_path: Path) -> None:
+    docs = docs_with(tmp_path, **{"spec/all/surfaces.yaml": PLATFORM, "spec/shop/surfaces.yaml": PRODUCT})
+    known, findings = surfaces.load_vocabulary(docs, "shop")
+    assert set(known) == {"chat", "widget", "overview"} and not findings
+    assert set(surfaces.load_vocabulary(docs, "all")[0]) == {"chat", "widget"}
+
+
+def test_vocabulary_problems_are_reported(tmp_path: Path) -> None:
+    docs = docs_with(tmp_path, **{"spec/all/surfaces.yaml": PLATFORM, "spec/shop/surfaces.yaml": "- id: chat\n  name: Again\n- name: no id\n- id: bare\n"})
+    msgs = [str(f) for f in surfaces.check_vocabularies(docs)]
+    assert any("duplicate surface id" in m for m in msgs)
+    assert any("no 'id'" in m for m in msgs)
+    assert any("no 'name'" in m for m in msgs)
+
+
+def test_requirement_surfaces_must_be_known(tmp_path: Path) -> None:
+    req = "---\nid: REQ-{n}\ntitle: T\nstatus: active\ndomain: UX\nsurfaces: {s}\n---\n\n**MUST:** x\n"
+    docs = docs_with(tmp_path, **{
+        "spec/all/surfaces.yaml": PLATFORM, "spec/shop/surfaces.yaml": PRODUCT,
+        "requirements/shop/REQ-1.md": req.format(n=1, s="[chat, overview]"),
+        "requirements/shop/REQ-2.md": req.format(n=2, s="[ghost]"),
+        "requirements/all/REQ-9001.md": req.format(n=9001, s="overview"),
+        "requirements/shop/REQ-3.md": "---\nid: REQ-3\ntitle: T\nstatus: active\n---\n\nno surfaces = every surface\n",
+    })
+    msgs = [str(f) for f in surfaces.check_requirements(docs)]
+    assert len(msgs) == 2, msgs
+    assert any("REQ-2" in m and "'ghost'" in m for m in msgs)
+    assert any("REQ-9001" in m and "'overview'" in m for m in msgs), "a platform requirement sees only platform surfaces"
+
+
+def test_binding_surface_map_is_checked(tmp_path: Path) -> None:
+    docs, svc = tmp_path / "docs", tmp_path / "svc"
+    sha = make_docs(docs, **{"spec/all/surfaces.yaml": PLATFORM})
+    make_service(svc, sha, {**BINDING, "surfaces": {"chat": ["app/overview.py"], "ghost": "app/", "widget": ["web/**"]}})
+    service, findings, _ = open_service(svc, docs)
+    msgs = [str(f) for f in findings]
+    assert service is not None
+    assert service.binding.surfaces["chat"] == ("app/overview.py",)
+    assert any("surfaces.ghost" in m and "no surface 'ghost'" in m for m in msgs)
+    assert any("surfaces.widget" in m and "matches nothing" in m for m in msgs)
+    assert not any("surfaces.chat" in m for m in msgs)
+
+
+def test_binding_with_surfaces_only_needs_no_domain(tmp_path: Path) -> None:
+    docs, svc = tmp_path / "docs", tmp_path / "svc"
+    sha = make_docs(docs, **{"spec/all/surfaces.yaml": PLATFORM})
+    b = {k: v for k, v in BINDING.items() if k != "domains"}
+    make_service(svc, sha, {**b, "surfaces": {"chat": "app/"}})
+    service, findings, errors = open_service(svc, docs)
+    assert service is not None and not errors, (findings, errors)
+    assert not [f for f in findings if "domains" in str(f) or "surfaces" in str(f)]
+
+
+def test_malformed_surface_map_is_reported(tmp_path: Path) -> None:
+    svc, docs = setup(tmp_path, binding={**BINDING, "surfaces": ["chat"]})
+    service, findings, _ = open_service(svc, docs)
+    assert service is None and any("surfaces" in str(f) and "must map" in str(f) for f in findings)

@@ -136,6 +136,11 @@ prompt — the shared review contract from `review.contractSource` (three lenses
   no requirements — "(none for this repo)". A load failure does not fail the review (unlike the contract): the review runs
   without the section. The load outcome is the `review.requirements` attribute (`error`/`none`/a number) on the `review.material` span.
   The file format is described in `requirements/README.md` of the requirements repository.
+  **Selection by surface:** when the repo under review maps its paths to surfaces (`surfaces:` of its
+  `spec-binding.yaml`, spec/README.md), a code review keeps only the requirements whose `surfaces` meet the PR's (those
+  its changed files fall under, plus a `Surfaces: a, b` line of the PR body — it only adds) and those naming no
+  surface. Test paths and lockfiles are neutral; a changed file no surface claims, no map or an unreadable one → every
+  requirement (the attribute `review.surfaces`: the selection, `all (unmapped N)`, `all (no map)`, `error`).
 - **Acceptance-criteria coverage** (`review.acCoverage`, on by default; `ac.mjs`). A code PR that names its plan —
   `Implements plans/<slug>.md (<plan PR url>)` in the body, as `dev-implement` writes it — gets a check without the LLM:
   the plan is read from the default branch of the repo in that URL (else `acCoverage.plansRepo`, else
@@ -355,6 +360,7 @@ disagree. The review result (the `review.pull` log/span) carries `llmVerdict`, `
 | `repo-settings.mjs` / `repo-settings.test.mjs` | parsing repo settings (repo → organization → `config.json`) from GitHub variables or from `bot/settings.json` (Forgejo); the loaders are in the providers; offline tests. |
 | `effective.mjs` | read-only: a table of effective settings across all repos and where each value came from (`doc-sync.yml`, `mode=effective`). |
 | `dryrun.mjs` | local preview of the card block without writing. |
+| `eval.mjs` | review eval: the code reviewer on a set of real PRs with known verdicts, nothing written (see «Review eval»). |
 | `digest.mjs` / `digest-collect.mjs` / `digest-core.mjs` | digest of merged PRs (`digest.yml`): collection by an org-wide search → LLM slices → the archive and the queue in `doc-bot/state` (see "PR digest"). |
 | `digest-notify.mjs` | sending the digest queue to Telegram supergroup topics (a job on `ubuntu-latest`). |
 | `digest-{ecosystem,tasks,marketing,qa}-prompt.md` / `digest.test.mjs` | slice prompts / offline digest tests. |
@@ -633,12 +639,36 @@ the span where it happened. Every `console.*` line goes to Loki with the `trace_
   (bytes of the JSON body, default 600000; above it the reuse index and then the file bodies are dropped, and if even the diff
   does not fit — a "needs a human" comment without an LLM call), reuse-index lines are cut at 300 characters. If `413` still
   shows up, the budget has drifted from the ingress limit (LiteLLM's `proxy-body-size`): consider adding `413` to the rule.
+- **Reviewer tools** (`review.tools`, `tools.mjs`; code review). The reviewer may call functions before it answers:
+  `get_requirement(id)` and `search_requirements(query)` over every active requirement of the product (not only those
+  in the prompt), `read_docs(path)` over the product docs repo (the plan a PR implements), `read_file(path, lines)`, `grep(text, path)` and `list_dir(path)` over a clone of the PR head (no
+  escape from it). The prompt carries the requirements that fit `review.requirements.maxBytes` in full and an INDEX
+  (`id — title`) of the rest, so none is out of reach. A bounded loop: at most `maxRounds` (6) tool rounds and
+  `maxTotalBytes` (120000, never past `maxPromptBytes`) of results, each cut at `maxResultBytes` (16000); then the
+  answer is asked for in JSON mode. The skeptic (verify) gets what the reviewer fetched, so a finding grounded on a
+  fetched requirement is judged on the same text. Needs an OpenAI-compatible `tools` API behind the LLM gateway; a
+  client without it, or `enabled: false`, → one plain call as before. Span attribute `review.tool_calls`.
+- **Deferred by plan** (`applyDeferred`). A requirement the plan a PR implements EXPLICITLY leaves to a later slice is
+  not a blocker in this PR: the reviewer marks the comment `"deferred": "<plan path> § <slice>"` (quoting the plan
+  line), the bot posts it as a 🗓️ note with severity minor, and a `request_changes` that rested only on such comments
+  becomes `approve` (`comment` if a human question remains). Without that line in the plan a violated requirement is a
+  finding as usual.
+- **Review in parts** (`review.parts`, `chunks.mjs`). A code PR whose diff is over `maxDiffChars` is split into parts
+  of at most that size — files in path order, a file over the limit on hunk boundaries — up to `review.parts.max` (6)
+  parts. Each part is a request of its own (the same rules, requirements and norm; the bodies of its own changed files;
+  a `REVIEW IN PARTS` section with the PR's whole file list), reviewed and verified like a whole PR, at most
+  `review.parts.concurrency` (3) at a time. A synthesis request then writes the review of the whole PR from the parts'
+  summaries and findings, adding only findings that span parts; the verdict is the worst one. Files GitHub sent without
+  a patch get it from git (a depth-1 fetch of the merge base and the head). Cost: parts + 1 reviewer calls. Span
+  attribute `review.parts`; `review.parts.enabled: false` → one request, as before.
 - **Coverage fails closed** (`review.coverage`). A changed file the bot did not see — its patch cut by `maxDiffChars`, or no
   patch from the forge for a file that changes lines (GitHub drops the patch of a large file) — turns the verdict into
-  `request_changes` with the list of those files: the bot never approves what it has not read. Lockfiles, binaries,
+  `request_changes` with the list of those files: the bot never approves what it has not read. With review in parts,
+  unseen means beyond `review.parts.max` parts or without a patch even from git. Lockfiles, binaries,
   snapshots and minified bundles are excluded by a built-in list; `review.coverage.ignore` (CODEOWNERS-style globs) adds a
   repo's own generated paths; a pure rename does not count. `review.coverage.failClosed: false` keeps only the note.
-  Requirements cut by `review.requirements.maxBytes` are a note, not a block. Span attributes `review.unseen_files`,
+  Requirements cut by `review.requirements.maxBytes` are a note, not a block (with reviewer tools none is cut off:
+  they are in the index). Span attributes `review.unseen_files`,
   `review.requirements_omitted`.
 - If something was dropped from the context to fit the limit (the reuse index, whole file bodies), the review body gets a
   note — the review ran on the diff.
@@ -697,6 +727,25 @@ if it is missing), and saves the state to `stateRepo@doc-bot/state`.
 GH_TOKEN=… LLM_BASE_URL=… LLM_MODEL=… LLM_API_KEY=… \
   node bot/dryrun.mjs <repo> [baseline | baseSha] [headSha]
 ```
+
+### Review eval
+
+`eval.mjs` runs the code reviewer on real PRs whose right verdict is known and scores it — the way to measure a
+change to the reviewer before it ships. Nothing is written: every forge call off a read list is recorded, not made,
+and the PR's earlier reviews and comments are hidden (they would leak the verdict); a closed or draft PR is reviewed
+as if open, so the cases are closed draft PRs with a seeded defect (the live bot skips drafts) and merged PRs.
+
+```bash
+GH_TOKEN=… BOT_CONFIG_LOCAL=<fork>/bot/config.local.json LLM_BASE_URL=… LLM_API_KEY=… REVIEW_LLM_MODEL=… \
+  node bot/eval.mjs --cases <fork>/eval/review-cases.json --out after.json
+# the same cases without the change being measured:
+  node bot/eval.mjs --cases … --set review.tools.enabled=false --set review.parts.enabled=false --out before.json
+```
+
+A case: `{ "id", "repo", "pr", "expect": "request_changes" | "approve", "mention": [...], "forbid": [...], "note" }` —
+`mention` strings must all occur in what the bot would post. The summary line: `caught`/`defects` (seeded defects
+blocked), `falseBlocks`/`clean` (clean PRs blocked), `errors`, `seconds`. Cases are product data: they live in the
+fork, next to its requirements.
 `baseline` — a preview of the initial full card. Prints the card block + flags, writes nothing.
 
 ## Idempotency / loops

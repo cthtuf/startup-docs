@@ -13,12 +13,13 @@ import {
   heuristicPlanDocs, reReviewSection, priorThreadSection,
   parseVerifyJson, applyVerifyResult, commandGateDecision,
   resolveContractSource, contractConfigured, checkContract, loadReviewContract, handleReviewGate, syncApproveBody,
-  VERDICT_LINE, setVerdictLine, effectiveVerdict, isFinding, escalateFindings,
+  VERDICT_LINE, setVerdictLine, effectiveVerdict, isFinding, escalateFindings, applyDeferred, DEFERRED_RULE,
   parseHumanVerifyJson, applyHumanVerifyResult, verifyHumanCall, formatPriorThread,
   handleReviewCommand, LLM_UNAVAILABLE_MARKER, llmUnavailableBody, llmUnavailableNoted, llmFailureIsFinal,
   fitReviewPrompt, promptBytes, diffOmittedFiles, coverageNote, promptTooLargeBody, PROMPT_TOO_LARGE_MARKER,
   parseRequirementFile, selectActiveRequirements, renderRequirementsSection, requirementsAttr, loadRequirements,
   coverageGaps, coverageFindings, mergeFindings, requirementsOmitted,
+  prSurfaces, declaredSurfaces, surfacesAttr, requirementSurfaces,
   planGateFindings, planGateSection, acFindings, acSection, applyDeterministic,
   specRecordsOf, specBasisCheck, specBasisSection, namedTexts,
 } from './review.mjs';
@@ -476,6 +477,26 @@ const APPROVE_LINE = 'Verdict: no changes required.';
   ok(isFinding({ path: 'plans/x.md', line: 4, confidence: 85, body: 'b' }, { minConfidence: 80, isPlan: true }), 'isFinding: plan comment without severity counts');
 }
 
+// (1b) Deferred by plan → a note, never a block
+{
+  const RC = (comments, extra = {}) => ({ verdict: 'request_changes', summary: `Gap.\n\n${VERDICT_LINE.request_changes}`, comments, ...extra });
+  const gap = { path: 'src/notify-pass.ts', line: 106, severity: 'major', confidence: 95, body: 'REQ-9033: no business window', deferred: 'plans/notify.md § C4' };
+  const bug = { path: 'src/a.ts', line: 3, severity: 'major', confidence: 95, body: 'race' };
+  const a = applyDeferred(RC([gap]));
+  ok(a.verdict === 'approve' && a.comments[0].severity === 'minor' && a.comments[0].body.includes('plans/notify.md § C4') && a.comments[0].body.includes('REQ-9033') && a.deferred === 1,
+    'applyDeferred: only deferred gaps → approve, the gap stays as a note naming the plan');
+  ok(a.summary.endsWith(VERDICT_LINE.approve) && a.summary.includes('🗓️'), 'applyDeferred: verdict line rewritten, the lift is said');
+  const b = applyDeferred(RC([gap, bug]));
+  ok(b.verdict === 'request_changes' && b.comments[1].severity === 'major', 'applyDeferred: a real finding still blocks');
+  const h = applyDeferred(RC([gap], { needs_human_reason: 'Which window?' }));
+  ok(h.verdict === 'comment' && h.ambiguous === true, 'applyDeferred: a human question left → comment');
+  ok(applyDeferred(RC([{ ...gap, deferred: '  ' }])).verdict === 'request_changes', 'applyDeferred: an empty deferred is no deferral');
+  const plain = RC([bug]);
+  ok(applyDeferred(plain) === plain && applyDeferred(RC([gap]), { isPlan: true }).verdict === 'request_changes', 'applyDeferred: nothing deferred / plan review → untouched');
+  const sec = renderRequirementsSection({ source: 'x', items: [{ id: 'REQ-1', title: 'T', body: 'MUST' }] });
+  ok(sec.includes(DEFERRED_RULE.trim().slice(0, 40)) && DEFERRED_RULE.includes('"deferred"'), 'the requirements section tells the reviewer how to mark a deferred gap');
+}
+
 // (2) Finding ⇒ request_changes (deterministic)
 {
   const base = (comments, extra = {}) => ({ verdict: 'comment', ambiguous: true, summary: `Analysis.\n\n${HUMAN}`, needs_human_reason: 'Keep X or switch to Y?', comments, ...extra });
@@ -814,11 +835,12 @@ const cleanMerge = (over = {}) => ({
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
   const contract = Buffer.from('rules\n## Output\n{"verdict": "approve"}').toString('base64');
   const APPROVE_JSON = JSON.stringify({ verdict: 'approve', summary: 'OK.\n\nVerdict: no changes required.', comments: [] });
-  const run = async ({ fx = cleanMerge(), reviews = [approvedAt('a1')], comments = [], repo = {}, llm: llmImpl, command = false, lastAttempt = false, requirements, noContract = false } = {}) => {
+  const run = async ({ fx = cleanMerge(), reviews = [approvedAt('a1')], comments = [], repo = {}, llm: llmImpl, chat = null, command = false, lastAttempt = false, requirements, noContract = false, prFiles = null, top = {}, reviewCfg = {} } = {}) => {
     const posted = [];
     const prompts = [];
     let llmCalls = 0;
-    const llm = async (system, user) => { llmCalls += 1; prompts.push(user); return llmImpl ? llmImpl() : APPROVE_JSON; };
+    const llm = async (system, user) => { llmCalls += 1; prompts.push(user); return llmImpl ? llmImpl(user) : APPROVE_JSON; };
+    if (chat) llm.chat = async (messages, opts) => { llmCalls += 1; prompts.push(messages.map((m) => m.content).join('\n')); return chat(messages, opts); };
     globalThis.fetch = async (url, init = {}) => {
       const u = String(url);
       const m = init.method || 'GET';
@@ -834,7 +856,7 @@ const cleanMerge = (over = {}) => ({
       if (u.includes('/issues/comments/1/reactions') && m === 'POST') { posted.push({ kind: 'reaction', ...JSON.parse(init.body) }); return reply(201, {}); }
       if (u.includes('/issues/5/comments')) return reply(200, comments);
       if (u.includes('/pulls/5/comments')) return reply(200, []);
-      if (u.includes('/pulls/5/files')) return reply(200, [{ filename: 'src/x.js', status: 'modified', patch: PATCH_H }]);
+      if (u.includes('/pulls/5/files')) return reply(200, prFiles || [{ filename: 'src/x.js', status: 'modified', patch: PATCH_H }]);
       const gc = /\/git\/commits\/(\w+)$/.exec(u);
       if (gc) return fx.commits[gc[1]] ? reply(200, fx.commits[gc[1]]) : reply(404, {});
       const cmp = /\/compare\/(.+)$/.exec(u);
@@ -845,8 +867,8 @@ const cleanMerge = (over = {}) => ({
       return reply(404, { message: `unexpected ${m} ${u}` });
     };
     const ccfg = {
-      ...cfg, stateRepo: 'acme/docs', stateBranch: 'doc-bot/state', clone: { enabled: false },
-      review: { ...cfg.review, contractSource: noContract ? null : { repo: 'acme/dev-kit', path: 'c.md', ref: 'main' }, requirements },
+      ...cfg, stateRepo: 'acme/docs', stateBranch: 'doc-bot/state', clone: { enabled: false }, ...top,
+      review: { ...cfg.review, contractSource: noContract ? null : { repo: 'acme/dev-kit', path: 'c.md', ref: 'main' }, requirements, ...reviewCfg },
       repos: { 'on-repo': { review: { enabled: true, ...repo } } },
     };
     try {
@@ -896,6 +918,38 @@ const cleanMerge = (over = {}) => ({
   ok(pn.threw && /need repo \+ path; repo beta\/kit/.test(pn.threw.message) && pn.llmCalls === 0,
     'e2e contract: per-repo repo with no instance path → half-configured → throws naming the repo (as a half-configured config does)');
 
+  // Review in parts: a diff over maxDiffChars is split; each part is reviewed, then a synthesis pass.
+  const bigPatch = (n) => `@@ -1,1 +1,${n} @@\n${Array.from({ length: n }, (_, i) => `+line ${i}`).join('\n')}`;
+  const bigFiles = ['src/a.js', 'src/b.js', 'src/c.js'].map((filename) => ({ filename, status: 'modified', additions: 60, deletions: 0, patch: bigPatch(60) }));
+  const bigPr = { reviews: [], fx: { commits: {}, compares: {} }, prFiles: bigFiles, top: { maxDiffChars: 900 } };
+  const parts = await run({ ...bigPr, command: true });
+  const partPrompts = parts.prompts.filter((p) => p.includes('REVIEW IN PARTS: this is part'));
+  ok(!parts.threw && parts.out.result.parts === 3 && partPrompts.length === 3, 'e2e parts: 3 files over maxDiffChars → 3 part requests');
+  ok(parts.prompts.some((p) => p.includes('FINAL PASS OF A REVIEW IN PARTS')) && parts.llmCalls === 4, 'e2e parts: + one synthesis request');
+  ok(review(parts)?.event === 'APPROVE' && !parts.out.result.coverage.unseen.length, 'e2e parts: every file seen → the approve stands');
+  ok(partPrompts.every((p) => (p.match(/^### src\//gm) || []).length === 1), 'e2e parts: each part carries only its own file');
+  const finding = JSON.stringify({ verdict: 'request_changes', summary: 'Bug.\n\nVerdict: changes required.', comments: [{ path: 'src/b.js', line: 3, body: 'bug', severity: 'major', confidence: 95 }] });
+  const keepAll = JSON.stringify({ keep: [0], drop: [] });
+  const oneBad = await run({ ...bigPr, command: true, llm: (u) => (u.includes('FINDINGS TO VERIFY') ? keepAll : u.includes('[this part] src/b.js') ? finding : APPROVE_JSON) });
+  ok(review(oneBad)?.event === 'REQUEST_CHANGES' && review(oneBad).comments.some((c) => c.path === 'src/b.js'), 'e2e parts: a finding in one part → request_changes with its comment');
+  const capped = await run({ ...bigPr, command: true, reviewCfg: { parts: { max: 1 } } });
+  ok(review(capped)?.event === 'REQUEST_CHANGES' && capped.out.result.coverage.unseen.join(',') === 'src/b.js,src/c.js' && capped.llmCalls === 1,
+    'e2e parts: over review.parts.max → the rest is unseen → fail closed');
+  const off = await run({ ...bigPr, command: true, reviewCfg: { coverage: { failClosed: false }, parts: { max: 1 } } });
+  ok(review(off)?.event === 'APPROVE', 'e2e parts: coverage.failClosed=false → the note only');
+
+  // Reviewer tools: the code reviewer calls a tool; the skeptic (verify) sees what it fetched.
+  const toolTurns = [
+    { tool_calls: [{ id: 't1', type: 'function', function: { name: 'search_requirements', arguments: '{"query":"anything"}' } }] },
+    { content: JSON.stringify({ verdict: 'request_changes', summary: 'Bug.\n\nVerdict: changes required.', comments: [{ path: 'src/x.js', line: 1, body: 'bug', severity: 'major', confidence: 95 }] }) },
+  ];
+  const tl = await run({ reviews: [], fx: { commits: {}, compares: {} }, command: true, chat: async () => toolTurns.shift(), llm: (u) => (u.includes('FINDINGS TO VERIFY') ? JSON.stringify({ keep: [0], drop: [] }) : APPROVE_JSON) });
+  ok(!tl.threw && tl.out.result.toolCalls === 1 && review(tl)?.event === 'REQUEST_CHANGES', 'e2e tools: a tool round, then the verdict');
+  ok(tl.prompts.some((p) => p.includes('--- TOOLS ---')) && tl.prompts.some((p) => p.includes('FINDINGS TO VERIFY') && p.includes('MATERIAL THE REVIEWER FETCHED WITH TOOLS')),
+    'e2e tools: the prompt offers the tools; verify gets the fetched material');
+  const nt = await run({ reviews: [], fx: { commits: {}, compares: {} }, command: true, reviewCfg: { tools: { enabled: false } }, chat: async () => { throw new Error('chat must not be called'); } });
+  ok(!nt.threw && review(nt)?.event === 'APPROVE' && nt.prompts.every((p) => !p.includes('--- TOOLS ---')), 'e2e tools: review.tools.enabled=false → one plain call');
+
   // LLM unavailable. A fresh PR (no approval yet) → the full review runs and hits the LLM error.
   const fresh = { reviews: [], fx: { commits: {}, compares: {} } };
   const t402 = await run({ ...fresh, llm: () => { throw new LlmError('LLM -> 402 x', { status: 402, terminal: true, reason: '402 Insufficient Balance' }); } });
@@ -910,16 +964,16 @@ const cleanMerge = (over = {}) => ({
   ok(!last.threw && last.posted.filter((p) => p.kind === 'comment').length === 1 && last.out.results[0].outcome === 'llm_unavailable', 'e2e llm: 503 on the last attempt → comment, acknowledged');
   const mid = await run({ ...fresh, llm: e503, lastAttempt: false });
   ok(mid.threw instanceof LlmError && !mid.posted.length, 'e2e llm: 503 not on the last attempt → throw (queue retries), no comment');
-  const cmd402 = await run({ ...fresh, command: true, llm: () => { throw new LlmError('LLM -> 402', { status: 402, terminal: true, reason: '402 Insufficient Balance' }); } });
+  const cmd402 = await run({ ...bigPr, command: true, llm: () => { throw new LlmError('LLM -> 402', { status: 402, terminal: true, reason: '402 Insufficient Balance' }); } });
   ok(!cmd402.threw && cmd402.out.result.outcome === 'llm_unavailable' && cmd402.posted.filter((p) => p.kind === 'comment').length === 1, 'e2e llm: /docs-review hitting 402 → the same comment');
   ok(cmd402.posted.some((p) => p.kind === 'reaction' && p.content === 'eyes'), 'e2e command: 👀 reaction on the command comment');
   const e413 = () => { throw new LlmError('LLM -> 413 <html>', { status: 413, terminal: true, reason: '413 Request Entity Too Large' }); };
   const g413 = await run({ ...fresh, llm: e413 });
   const c413 = g413.posted.filter((p) => p.kind === 'comment');
   ok(!g413.threw && c413.length === 1 && c413[0].body.includes('413 Request Entity Too Large'), 'e2e llm: 413 → terminal at once (no retry delays), one comment');
-  const cmdAfter = await run({ ...fresh, command: true, comments: c413.map((x) => ({ user: BOT, body: x.body })), llm: e413 });
+  const cmdAfter = await run({ ...bigPr, command: true, comments: c413.map((x) => ({ user: BOT, body: x.body })), llm: e413 });
   ok(!cmdAfter.threw && cmdAfter.posted.filter((p) => p.kind === 'comment').length === 1, 'e2e command: after an «LLM unavailable» note on this head the command STILL gets a reply (was silent for hours)');
-  const big = await run({ ...fresh, command: true, repo: { maxPromptBytes: 10 } });
+  const big = await run({ ...bigPr, command: true, repo: { maxPromptBytes: 10 } });
   ok(!big.threw && big.llmCalls === 0 && big.posted.filter((p) => p.kind === 'comment').some((p) => p.body.includes(PROMPT_TOO_LARGE_MARKER)), 'e2e budget: prompt over review.maxPromptBytes → no LLM call, explicit comment asking a human');
 }
 
@@ -955,7 +1009,7 @@ const cleanMerge = (over = {}) => ({
   ok(renderRequirementsSection(null) === '' && renderRequirementsSection({ error: 'boom' }) === '', 'renderRequirementsSection: off / load error → no section');
   const one = Buffer.byteLength(`### REQ-30 — Title REQ-30 (Billing & limits)\n${sel[0].body}\n`);
   const cut = renderRequirementsSection({ ...src, maxBytes: one + 10 });
-  ok(cut.includes('REQ-30') && !cut.includes('REQ-10') && cut.endsWith('[truncated: 2 requirements omitted]'), 'renderRequirementsSection: cut at maxBytes on a whole requirement + omitted count');
+  ok(cut.includes('REQ-30') && !cut.includes('REQ-10') && cut.includes('[truncated: 2 requirements omitted]') && cut.endsWith(DEFERRED_RULE), 'renderRequirementsSection: cut at maxBytes on a whole requirement + omitted count');
   ok(requirementsAttr(null) === undefined && requirementsAttr({ error: 'x' }) === 'error' && requirementsAttr({ items: [] }) === 'none' && requirementsAttr(src) === '3', 'requirementsAttr: off / error / none / count');
 
   const base = { full: 'acme/x', prNumber: 7, baseRef: 'main', headSha: 'h', reviewMd: 'RULES', diffText: 'DIFF' };
@@ -1005,6 +1059,36 @@ const cleanMerge = (over = {}) => ({
   globalThis.fetch = async () => reply(500, { message: 'boom' });
   ok(await loadRequirements({ cfg: qcfg, rc: {}, deps: { tokenFor } }).then(() => false, () => true), 'loadRequirements: GitHub 5xx → throws (the review turns it into review.requirements=error)');
   globalThis.fetch = realFetch;
+}
+
+// --- Surfaces: the PR's surfaces select the requirements ---
+{
+  const { parseSurfaceMap } = await import('./norm.mjs');
+  const map = parseSurfaceMap([
+    'docs:', '  repo: acme/docs', 'paths:', '  code: [src]', '  tests: [tests, e2e]',
+    'surfaces:', '  chat: [src/chat/, src/agui/]', '  admin:', '    - src/admin/', '    - src/shared/admin-*.ts', '  widget: src/widget/',
+  ].join('\n'));
+  ok(JSON.stringify(map.surfaces) === JSON.stringify({ chat: ['src/chat/', 'src/agui/'], admin: ['src/admin/', 'src/shared/admin-*.ts'], widget: ['src/widget/'] }) && map.tests.join(',') === 'tests,e2e',
+    'parseSurfaceMap: inline lists, "- path" lines, a scalar; paths.tests');
+  ok(Object.keys(parseSurfaceMap('docs:\n  repo: a/b\n').surfaces).length === 0, 'parseSurfaceMap: no surfaces block → empty');
+  const f = (...names) => names.map((filename) => ({ filename }));
+  const one = prSurfaces({ files: f('src/chat/x.ts', 'tests/chat.test.ts', 'package-lock.json'), map });
+  ok(one.filter && one.surfaces.join(',') === 'chat' && !one.unmapped.length, 'prSurfaces: mapped file → its surface; tests and lockfiles are neutral');
+  const two = prSurfaces({ files: f('src/agui/a.ts', 'src/shared/admin-x.ts'), map });
+  ok(two.filter && two.surfaces.join(',') === 'admin,chat', 'prSurfaces: globs and several surfaces');
+  const open = prSurfaces({ files: f('src/chat/x.ts', 'src/billing/y.ts'), map });
+  ok(!open.filter && open.unmapped.join(',') === 'src/billing/y.ts', 'prSurfaces: an unmapped file → no selection (every requirement)');
+  ok(!prSurfaces({ files: f('src/x.ts'), map: null }).filter, 'prSurfaces: no map → no selection');
+  ok(prSurfaces({ files: f('src/chat/x.ts'), map, declared: ['widget'] }).surfaces.join(',') === 'chat,widget', 'prSurfaces: declared surfaces only add');
+  ok(declaredSurfaces('Fix.\nSurfaces: chat, Widget  admin\nsurfaces: bad!x').join(',') === 'chat,widget,admin', 'declaredSurfaces: the body line(s), lower-cased, junk dropped');
+  ok(surfacesAttr(open) === 'all (unmapped 1)' && surfacesAttr(one) === 'chat' && surfacesAttr({ error: 'x' }) === 'error', 'surfacesAttr');
+  const req = (id, surfaces) => ({ id, status: 'active', path: `requirements/p/${id}.md`, meta: surfaces === undefined ? {} : { surfaces } });
+  const reqs = [req('REQ-1', ['chat']), req('REQ-2', ['admin']), req('REQ-3'), req('REQ-4', 'widget')];
+  ok(selectActiveRequirements(reqs, { product: 'p', surfaces: ['chat'] }).map((r) => r.id).join(',') === 'REQ-1,REQ-3', 'selectActiveRequirements: by surface + those naming none');
+  ok(selectActiveRequirements(reqs, { product: 'p' }).length === 4, 'selectActiveRequirements: no surfaces → every active one');
+  ok(requirementSurfaces(req('REQ-4', 'widget')).join(',') === 'widget', 'requirementSurfaces: a scalar is one surface');
+  const sec = renderRequirementsSection({ items: [req('REQ-1', ['chat'])].map((r) => ({ ...r, title: 't', body: 'b' })), source: 's', surfaces: ['chat'] });
+  ok(sec.includes('selected for surfaces chat'), 'renderRequirementsSection: the header names the selection');
 }
 
 // --- Coverage: fail closed when the bot did not see the whole PR ---

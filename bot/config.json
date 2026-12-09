@@ -59,6 +59,8 @@
     "contractSource": null,
     "requirements": { "enabled": false, "repo": null, "path": "requirements", "maxBytes": 24000 },
     "coverage": { "failClosed": true, "ignore": [] },
+    "parts": { "enabled": true, "max": 6, "concurrency": 3 },
+    "tools": { "enabled": true, "maxRounds": 6, "maxResultBytes": 16000, "maxTotalBytes": 120000 },
     "planGate": true,
     "acCoverage": { "enabled": true, "plansRepo": null },
     "norm": { "enabled": true, "bindingFile": "spec-binding.yaml", "maxBytes": 16000 }

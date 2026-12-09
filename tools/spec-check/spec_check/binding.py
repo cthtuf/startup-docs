@@ -15,11 +15,12 @@ import yaml
 
 from .labels import BINDING_FILE
 from .model import Finding
+from .surfaces import parse_map
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
-TOP_KEYS = {"docs", "product", "service", "paths", "domains"}
+TOP_KEYS = {"docs", "product", "service", "paths", "domains", "surfaces"}
 
 
 @dataclass
@@ -32,6 +33,7 @@ class Binding:
     code: tuple[str, ...]
     tests: tuple[str, ...]
     domains: dict[str, dict[str, Any]] = field(default_factory=dict)
+    surfaces: dict[str, tuple[str, ...]] = field(default_factory=dict)  # surface id → paths (surfaces.py)
 
     @property
     def path(self) -> Path:
@@ -72,9 +74,14 @@ def load_binding(root: Path, name: str | None = None) -> tuple[Binding | None, l
     code, tests = _strings(paths.get("code")), _strings(paths.get("tests"))
     if code is None or tests is None:
         findings.append(Finding(where, "paths", "needs code: and tests: (a path or a list of paths)"))
+    surface_map, surface_findings = parse_map(data.get("surfaces"), where)
+    findings += surface_findings
     domains = data.get("domains")
-    if not isinstance(domains, dict) or not domains:
-        findings.append(Finding(where, "domains", "must map at least one domain to its binding"))
+    # A service with no norm domain may still bind its paths to surfaces (the review bot reads only that).
+    if domains is None and surface_map:
+        domains = {}
+    elif not isinstance(domains, dict) or not domains:
+        findings.append(Finding(where, "domains", "must map at least one domain to its binding (or bind surfaces only)"))
         domains = {}
     for d, block in domains.items():
         if block is not None and not isinstance(block, dict):
@@ -82,7 +89,7 @@ def load_binding(root: Path, name: str | None = None) -> tuple[Binding | None, l
     if findings:
         return None, findings
     service = str(name or data.get("service") or root.resolve().name)
-    binding = Binding(root, repo, sha, product, service, code or (), tests or (), {d: b or {} for d, b in domains.items()})
+    binding = Binding(root, repo, sha, product, service, code or (), tests or (), {d: b or {} for d, b in domains.items()}, surface_map)
     for rel in (*binding.code, *binding.tests):
         if not (root / rel).exists():
             findings.append(Finding(where, "paths", f"'{rel}' does not exist"))

@@ -45,8 +45,12 @@ import { buildDiffText, readChangedFiles, readNamedFiles, gatherReuseIndex, LlmE
 import { createGithubForge } from './forge/github.mjs';
 import { isBotUser } from './forge/common.mjs';
 import { span } from './telemetry.mjs';
+import { planParts, seenFiles, partDiffText, partSection, mergePartReviews, buildSynthesisUserMessage, mapLimit } from './chunks.mjs';
+import { parseUnifiedDiff } from './forge/forgejo.mjs';
+import { diffCommits, openRepoClone } from './clone.mjs';
+import { reviewWithTools, requirementsIndexSection, fetchedSection, TOOLS_NOTE, extractJsonObject } from './tools.mjs';
 import { planGate, parseAcTable, acCoverage, planRefOf, scanAcTags } from './ac.mjs';
-import { loadBinding, loadNormSlice, touchedCandidates, renderNormSection, sliceRecords, BINDING_FILE } from './norm.mjs';
+import { loadBinding, loadNormSlice, touchedCandidates, renderNormSection, sliceRecords, loadSurfaceMap, BINDING_FILE } from './norm.mjs';
 import { t, fillPrompt, verdictLines, VERDICT_PREFIX } from './i18n.mjs';
 import { CONFIG, brand } from './config.mjs';
 
@@ -303,6 +307,42 @@ export function escalateFindings(parsed, { minConfidence = 80, isPlan = false } 
   return { ...parsed, verdict: 'request_changes', ambiguous: false, escalated: true, summary: setVerdictLine(parsed.summary, 'request_changes', note) };
 }
 
+// read_docs: a file of the product docs repo (requirements + plans) at its default branch, or null. The repo is
+// rc.requirementsRepo (else review.requirements.repo); the token is the installation's for that repo. Lazy.
+export function docsRepoReader({ forge, token, cfg, rc }) {
+  const repo = rc?.requirementsRepo || cfg.review?.requirements?.repo;
+  if (!repo) return null;
+  let ctx = null;
+  return async (path) => {
+    ctx ??= (async () => {
+      const t = await forge.tokenFor(repo).catch(() => token);
+      return { t, ref: await forge.defaultBranch(t, repo) };
+    })();
+    const { t, ref } = await ctx;
+    return forge.fileContent(t, repo, path, ref);
+  };
+}
+
+// Deferred by plan: a requirement gap the PR's plan explicitly leaves to a LATER slice is a note, not a block (owner's
+// decision 09.12.2026). The reviewer marks such a comment `deferred: "<plan path § slice>"`; here it becomes
+// non-blocking (severity minor, a prefix naming the plan), and a request_changes that rested only on such comments
+// is lifted — to approve, or to comment when a human question remains. Code review only. Pure.
+export function applyDeferred(parsed, { minConfidence = 80, isPlan = false } = {}) {
+  if (isPlan || !parsed) return parsed;
+  let count = 0;
+  const comments = (parsed.comments || []).map((c) => {
+    const ref = typeof c?.deferred === 'string' ? c.deferred.trim() : '';
+    if (!ref) return c;
+    count += 1;
+    return { ...c, severity: 'minor', deferred: ref, body: `${t('review.deferredByPlan', { ref })}\n\n${c.body || ''}` };
+  });
+  if (!count) return parsed;
+  const out = { ...parsed, comments, deferred: count };
+  if (effectiveVerdict(parsed) !== 'request_changes' || hasFindings(out, { minConfidence, isPlan })) return out;
+  const verdict = String(parsed.needs_human_reason || '').trim() ? 'comment' : 'approve';
+  return { ...out, verdict, ambiguous: verdict === 'comment', summary: setVerdictLine(parsed.summary, verdict, t('review.deferredLifted', { count })) };
+}
+
 // Strip a leaked <think> block / ```json fence (reasoning backends, DeepSeek) and JSON.parse; null on failure.
 function parseLooseJson(content) {
   const cleaned = String(content ?? '')
@@ -315,7 +355,8 @@ function parseLooseJson(content) {
     const p = JSON.parse(cleaned);
     return p && typeof p === 'object' ? p : null;
   } catch {
-    return null;
+    // Prose around the object, or tool-call markup after it: the first balanced JSON object.
+    return extractJsonObject(cleaned);
   }
 }
 
@@ -465,7 +506,7 @@ function codeownersGlobToRe(pattern) {
   return new RegExp((anchored ? '^' : '(^|/)') + re + (dirAll.endsWith('**') ? '' : '(/|$)'));
 }
 
-export function buildReviewUserMessage({ full, prNumber, baseRef, headSha, reviewMd, requirements, norm = '', acCheck = '', diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription }) {
+export function buildReviewUserMessage({ full, prNumber, baseRef, headSha, reviewMd, requirements, norm = '', acCheck = '', part = '', tools = false, diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription }) {
   const overlay = reviewMd
     ? `--- REPO REVIEW.md (overlay; base branch ${baseRef}) ---\n${reviewMd}`
     : '--- REPO REVIEW.md ---\n(none — apply the common contract only)';
@@ -474,7 +515,14 @@ export function buildReviewUserMessage({ full, prNumber, baseRef, headSha, revie
     ? `\n\n--- REUSE INDEX (identifiers this PR INTRODUCES that ALREADY EXIST elsewhere in the repo — inspect for the reuse-over-reinvent lens; each hit is a candidate the PR may be duplicating) ---\n${reuseIndex}`
     : '';
   return `Repository: ${full} (PR #${prNumber}, base ${baseRef}, head ${String(headSha).slice(0, 12)})\n\n` +
-    `${overlay}${renderRequirementsSection(requirements)}${norm}${acCheck}${prDescriptionSection(prDescription)}${priorThreadSection(priorThread)}${reReviewSection(extraContext)}\n\n--- CODE DIFF ---\n${diffText}${files}${reuse}`;
+    `${overlay}${tools ? renderToolRequirements(requirements) : renderRequirementsSection(requirements)}${norm}${acCheck}${prDescriptionSection(prDescription)}${priorThreadSection(priorThread)}${reReviewSection(extraContext)}${part}${tools ? TOOLS_NOTE : ''}\n\n--- CODE DIFF ---\n${diffText}${files}${reuse}`;
+}
+
+// With tools: the requirements that fit in full (the cut line dropped) + an index of the rest (get_requirement). Pure.
+export function renderToolRequirements(requirements) {
+  if (!requirements || requirements.error) return renderRequirementsSection(requirements);
+  const { shown, omitted } = fitRequirements(requirements);
+  return renderRequirementsSection({ ...requirements, items: shown, maxBytes: Infinity }) + requirementsIndexSection(omitted);
 }
 
 // Earlier bot reviews + the human discussion on the PR (gathered on EVERY review) — so a repeat review builds
@@ -528,19 +576,44 @@ export function parseRequirementFile(text, path = '') {
   };
 }
 
-// Only `status: active` binds; the product's own requirements first, then `all/`, each by REQ number. Pure.
-export function selectActiveRequirements(reqs, { product = null } = {}) {
+// A requirement's surfaces (front matter `surfaces: [a, b]`); [] = every surface. Pure.
+export function requirementSurfaces(r) {
+  const v = r?.meta?.surfaces;
+  return (Array.isArray(v) ? v : v ? [v] : []).map(String).filter(Boolean);
+}
+
+// Only `status: active` binds; the product's own requirements first, then `all/`, each by REQ number. With `surfaces`
+// (the PR's, from prSurfaces) only the requirements naming one of them or naming none are kept. Pure.
+export function selectActiveRequirements(reqs, { product = null, surfaces = null } = {}) {
   const num = (id) => Number(/(\d+)/.exec(id)?.[1] ?? Infinity);
   const own = (r) => (product && r.path.split('/').at(-2) === product ? 0 : 1);
-  return (reqs || []).filter((r) => r && r.status === 'active')
+  const want = surfaces ? new Set(surfaces) : null;
+  const touches = (r) => { const rs = requirementSurfaces(r); return !want || !rs.length || rs.some((x) => want.has(x)); };
+  return (reqs || []).filter((r) => r && r.status === 'active' && touches(r))
     .sort((a, b) => own(a) - own(b) || num(a.id) - num(b.id) || a.id.localeCompare(b.id));
 }
 
 // requirements: null (feature off) or {error} → no section (the review runs as before); {items, source, maxBytes}
 // → the section, cut at maxBytes on a whole requirement. Pure.
+// The active requirements that fit maxBytes (whole ones, in order) and those that do not. Pure.
+export function fitRequirements(requirements) {
+  const items = requirements?.items || [];
+  const cap = requirements?.maxBytes ?? 24000;
+  let used = 0;
+  let i = 0;
+  for (; i < items.length; i++) {
+    const r = items[i];
+    const size = Buffer.byteLength(`### ${r.id} — ${r.title}${r.domain ? ` (${r.domain})` : ''}\n${r.body}\n`, 'utf8');
+    if (used + size > cap) break;
+    used += size;
+  }
+  return { shown: items.slice(0, i), omitted: items.slice(i) };
+}
+
 export function renderRequirementsSection(requirements) {
   if (!requirements || requirements.error) return '';
-  const head = `\n\n--- PRODUCT REQUIREMENTS (active; source ${requirements.source}) ---\n`;
+  const scope = requirements.surfaces ? `; selected for surfaces ${requirements.surfaces.join(', ') || '(none)'} + those naming no surface` : '';
+  const head = `\n\n--- PRODUCT REQUIREMENTS (active; source ${requirements.source}${scope}) ---\n`;
   const items = requirements.items || [];
   if (!items.length) return `${head}(none for this repo)`;
   const cap = requirements.maxBytes ?? 24000;
@@ -554,8 +627,14 @@ export function renderRequirementsSection(requirements) {
     used += size;
   }
   const omitted = items.length - blocks.length;
-  return `${head}${blocks.join('\n')}${omitted ? `\n[truncated: ${omitted} requirements omitted]` : ''}`.trimEnd();
+  return `${head}${blocks.join('\n')}${omitted ? `\n[truncated: ${omitted} requirements omitted]` : ''}`.trimEnd() + DEFERRED_RULE;
 }
+
+// How the reviewer reports a requirement the plan leaves to a later slice (applyDeferred).
+export const DEFERRED_RULE = '\n\nIf the plan this PR implements EXPLICITLY assigns what a requirement asks for to a LATER slice or PR, ' +
+  'the gap is not a blocker here: report it as an inline comment with "deferred": "<plan path> § <slice>" (quote the plan ' +
+  'line in the body; read the plan with read_docs when you have the tools). The bot posts it as a note and does not ' +
+  'block the PR for it. Without such an explicit line in the plan, a violated requirement is a finding as usual.';
 
 // Span attribute review.requirements: undefined (off) | error | none | <count>. Pure.
 // How many active requirements did not fit review.requirements.maxBytes (renderRequirementsSection's cut). Pure.
@@ -601,7 +680,8 @@ export async function loadRequirements({ cfg, rc, appId, appKey, forge = createG
     }
   }
   return {
-    items: selectActiveRequirements(reqs, { product: rc?.product }),
+    items: selectActiveRequirements(reqs, { product: rc?.product, surfaces: rc?.surfaces ?? null }),
+    surfaces: rc?.surfaces ?? null,
     all: reqs, // every status — the plan merge gate tells «missing» from «not active»
     source: `${q.repo.split('/').pop()}/${base}@${ref}`,
     maxBytes: q.maxBytes ?? 24000,
@@ -1002,7 +1082,7 @@ async function baseMergeApprove({ forge, token, cfg, rc, full, prNumber, headSha
 }
 
 // One span per reviewed PR; the result (skip reason / verdict) lands on it, so a trace answers "why no review".
-function reviewOnePull(args) {
+export function reviewOnePull(args) {
   const attrs = { 'github.repo': args.full, 'github.pr': args.prNumber, 'git.sha': args.headSha, 'review.force': !!args.force };
   return span('review.pull', attrs, async (s) => {
     const out = await reviewOnePullSpanned(args).catch((e) => llmUnavailable(e, args));
@@ -1101,6 +1181,44 @@ export function coverageNote({ omitted = [], dropped = [], max = 20 }) {
   return parts.length ? `\n\n${parts.join('\n\n')}` : '';
 }
 
+// --- Surfaces of a pull request → which requirements apply ---
+const SURFACE_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
+
+// `Surfaces: a, b` line(s) of the PR body. They only ADD to the mapped surfaces: an author cannot narrow a review
+// by leaving a surface out. Pure.
+export function declaredSurfaces(body) {
+  const out = new Set();
+  for (const m of String(body || '').matchAll(/^\s*surfaces\s*:\s*(.+)$/gim)) {
+    for (const x of m[1].split(/[,\s]+/)) if (SURFACE_ID_RE.test(x.trim().toLowerCase())) out.add(x.trim().toLowerCase());
+  }
+  return [...out];
+}
+
+// The surfaces a PR touches, from the service's surface map. Test paths and files the coverage gate ignores
+// (lockfiles, binaries) are neutral. A changed file no surface claims makes the selection impossible → filter=false:
+// every requirement stays (fail open on selection, never on coverage). No map → filter=false. Pure.
+export function prSurfaces({ files, map, declared = [] }) {
+  const res = Object.entries(map?.surfaces || {}).map(([id, paths]) => [id, paths.map(codeownersGlobToRe)]);
+  const neutral = [...DEFAULT_COVERAGE_IGNORE, ...(map?.tests || []).map((p) => (p.endsWith('/') ? p : `${p}/`))].map(codeownersGlobToRe);
+  const found = new Set(declared);
+  const unmapped = [];
+  for (const f of files || []) {
+    const hit = res.filter(([, rx]) => rx.some((re) => re.test(f.filename))).map(([id]) => id);
+    hit.forEach((id) => found.add(id));
+    if (!hit.length && !neutral.some((re) => re.test(f.filename))) unmapped.push(f.filename);
+  }
+  const filter = res.length > 0 && unmapped.length === 0;
+  return { surfaces: [...found].sort(), unmapped, filter };
+}
+
+// Span attribute review.surfaces: the selection, or why there is none. Pure.
+export function surfacesAttr(s) {
+  if (!s) return undefined;
+  if (s.error) return 'error';
+  if (!s.filter) return s.unmapped?.length ? `all (unmapped ${s.unmapped.length})` : 'all (no map)';
+  return s.surfaces.join(',') || '(none)';
+}
+
 // --- Coverage: fail closed when the bot did not see the whole PR ---
 // A file the reviewer did not see: its patch was cut by maxDiffChars, or the forge sent no patch for a file that does
 // change lines (GitHub drops the patch of a large file). Generated / binary files the review cannot read anyway are
@@ -1112,10 +1230,16 @@ export const DEFAULT_COVERAGE_IGNORE = [
   '*.woff', '*.woff2', '*.ttf', '*.otf', '*.eot', '*.mp3', '*.mp4', '*.webm', '*.docx', '*.xlsx', '*.pptx', '*.bin',
 ];
 // `ignore` ADDS to DEFAULT_COVERAGE_IGNORE (a repo lists its own generated paths without restating the lockfiles).
-export function coverageGaps(files, { maxChars, ignore = [] } = {}) {
+// filename → excluded from coverage (DEFAULT_COVERAGE_IGNORE + review.coverage.ignore). Pure.
+export function coverageIgnored(ignore = []) {
   const res = [...DEFAULT_COVERAGE_IGNORE, ...(ignore || [])].map(codeownersGlobToRe);
-  const ignored = (f) => res.some((re) => re.test(f));
-  const cut = new Set(diffOmittedFiles(files, maxChars));
+  return (name) => res.some((re) => re.test(name));
+}
+
+// `seen` (a Set, from the review in parts): the files every piece of which a part carried — then nothing else counts.
+export function coverageGaps(files, { maxChars, ignore = [], seen = null } = {}) {
+  const ignored = coverageIgnored(ignore);
+  const cut = seen ? new Set((files || []).map((f) => f.filename).filter((n) => !seen.has(n))) : new Set(diffOmittedFiles(files, maxChars));
   const unseen = [];
   for (const f of files || []) {
     if (ignored(f.filename)) continue;
@@ -1189,6 +1313,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
   if (stateToken && !(await span('review.claim', () => forge.claimReview(stateToken, cfg, dedupKey)))) {
     return { pr: prNumber, skipped: 'dedup claim held by a concurrent trigger' };
   }
+  let workdir = null;
   try {
     // Ground EVERY review (not only the review command) on the prior bot reviews + human discussion, so a new commit
     // does not re-raise points already answered in the thread. Best-effort: a failure → no thread, review runs.
@@ -1196,7 +1321,14 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
 
     const diffText = buildDiffText(files, cfg.maxDiffChars);
     const prDescription = prDescriptionOf(pr);
-    let system, user, contractSource = null, requirements = null, dropped = [], gates = null, ac = null, norm = null;
+    let system, user, contractSource = null, requirements = null, dropped = [], gates = null, ac = null, norm = null, surf = null;
+    // One request per part (code review in parts); a plan review and a PR that fits are one request.
+    let requests = null, reviewFiles = files, partPlan = null;
+    const cov = cfg.review?.coverage || {};
+    const ignored = coverageIgnored(cov.ignore || []);
+    // Reviewer tools (code review): a clone at head that lives through the LLM calls, closed in finally.
+    const toolCfg = cfg.review?.tools || {};
+    const toolsOn = !usePlan && toolCfg.enabled !== false;
     await span('review.material', { 'review.mode': usePlan ? 'plan' : 'code', 'review.doc_kinds': usePlan ? doc.kinds.join(',') : undefined, 'review.files': files.length }, async (sm) => {
       if (usePlan) {
         // Ground on the PLAN + the ecosystem it must conform to + components.md (what already exists) — not code.
@@ -1218,12 +1350,21 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
         // Contract first: a broken/unreachable one fails the review before the (costly) clone.
         const contract = await loadReviewContract({ cfg, rc, forge });
         const reviewMd = await forge.fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
-        requirements = await gatherRequirements({ cfg, rc, forge });
+        surf = await span('review.surfaces', () => gatherSurfaces({ forge, token, cfg, full, headSha, files, pr }));
+        requirements = await gatherRequirements({ cfg, rc: surf.filter ? { ...rc, surfaces: surf.surfaces } : rc, forge });
         // AC coverage: the merged plan this PR implements (`Implements plans/<slug>.md …` in the body), its rows for this repo.
         ac = await span('review.ac', () => gatherAcPlan({ forge, token, cfg, rc, full, pr }));
         // Norm slice: the service's spec-binding.yaml at head → the records the diff touches, at the pinned docs SHA.
         const binding = await gatherBinding({ forge, token, cfg, full, headSha });
-        const { checkoutFiles, reuseIndex, acScan, normIds } = await gatherCodeMaterial({ forge, token, cfg, full, headSha, files, scanAc: !!ac?.rows, scanNorm: !!binding?.docsSha });
+        // Review in parts: every changed line reaches the reviewer — the PR is split into parts of maxDiffChars.
+        reviewFiles = await span('review.patches', () => fillMissingPatches({ forge, token, cfg, full, pr, headSha, files, ignored }));
+        const pc = cfg.review?.parts || {};
+        partPlan = planParts(reviewFiles, { maxChars: cfg.maxDiffChars, maxParts: pc.enabled === false ? 1 : (pc.max ?? 6), skip: ignored });
+        const parts = partPlan.parts.length ? partPlan.parts : [null];
+        if (toolsOn && (await cloneAllowed({ forge, token, cfg, full }))) workdir = await openRepoClone({ token, full, ref: headSha, forge });
+        const { checkoutFiles, reuseIndex, acScan, normIds } = await gatherCodeMaterial({
+          forge, token, cfg, full, headSha, files: reviewFiles, parts: parts.map((part) => part || reviewFiles), scanAc: !!ac?.rows, scanNorm: !!binding?.docsSha, dir: workdir?.dir,
+        });
         norm = binding?.docsSha
           ? await span('review.norm', () => gatherNorm({ forge, cfg, binding, touched: normIds || touchedCandidates({ files }) }))
           : binding;
@@ -1235,16 +1376,26 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
         contractSource = contract.source;
         const normText = renderNormSection(norm);
         const acCheck = acSection(ac, full.split('/').pop());
-        const fit = fitReviewPrompt({
-          system, maxBytes: rc.maxPromptBytes, checkoutFiles, reuseIndex,
-          build: (m) => buildReviewUserMessage({ full, prNumber, baseRef, headSha, reviewMd, requirements, norm: normText, acCheck, diffText, extraContext, priorThread, prDescription, ...m }),
+        requests = parts.map((part, i) => {
+          const fit = fitReviewPrompt({
+            system, maxBytes: rc.maxPromptBytes, checkoutFiles: checkoutFiles[i], reuseIndex: reuseIndex[i],
+            build: (m) => buildReviewUserMessage({
+              full, prNumber, baseRef, headSha, reviewMd, requirements, norm: normText, acCheck, extraContext, priorThread, prDescription,
+              part: part ? partSection({ index: i, total: parts.length, part, files: reviewFiles }) : '', tools: toolsOn,
+              diffText: part ? partDiffText(part) : diffText, // no reviewable part (only lockfiles/binaries) → the plain diff
+              ...m,
+            }),
+          });
+          return { user: fit.user, dropped: fit.dropped };
         });
-        user = fit.user;
-        dropped = fit.dropped;
+        user = requests[0].user;
+        dropped = [...new Set(requests.flatMap((r) => r.dropped))];
       }
       sm.setAttributes({
         'review.prompt_chars': system.length + user.length, 'review.prompt_bytes': promptBytes(system, user),
         'review.contract': contractSource || undefined, 'review.requirements': requirementsAttr(requirements),
+        'review.surfaces': surfacesAttr(surf),
+        'review.parts': requests ? requests.length : undefined,
         'review.dropped': dropped.join(',') || undefined,
         'review.plan_gate': gates ? (gates.gates.some((g) => g.blocked) ? 'blocked' : gates.gates.some((g) => g.missing.length) ? 'exception' : 'pass') : undefined,
         'review.ac': ac ? (ac.error ? 'error' : ac.skipped ? 'skipped' : ac.missing.length || ac.unknown.length ? 'missing' : 'ok') : undefined,
@@ -1254,49 +1405,86 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
 
     // Still over the budget (the diff + rules + thread alone) → no LLM call (a 413 / context overflow is certain):
     // say so in the PR once per head (always on the review command) and ask a human, instead of failing silently.
-    const bytes = promptBytes(system, user);
+    requests = requests || [{ user, dropped }];
+    const bytes = Math.max(...requests.map((r) => promptBytes(system, r.user)));
     if (bytes > rc.maxPromptBytes) return promptTooLarge({ forge, token, cfg, rc, full, prNumber, headSha, bytes, force });
 
-    const raw = await span('review.llm', () => llm(system, user));
-    const parsed0 = parseReviewJson(raw);
-    // A non-JSON / verdict-less LLM reply is TRANSIENT (a reasoning model occasionally leaks malformed output or
-    // an empty json_object) — throw (not a terminal `skipped`) so the queue message is NACKed and redelivered:
-    // the re-run's LLM call usually returns valid JSON. The claim is released in finally so the retry re-claims;
-    // alreadyReviewed dedups on head SHA so a retry never double-posts; maxReceiveCount→DLQ backstops a broken model.
-    if (!parsed0) {
-      const preview = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || '<empty>';
-      throw new Error(`LLM returned non-JSON for ${full}#${prNumber} @ ${headSha} — retrying (preview: ${preview})`);
-    }
-    // Finding ⇒ request_changes (deterministic): a `comment` carrying a blocker/major finding goes to the author
-    // as request_changes — BEFORE verify, so those findings face the skeptic like any other blocker.
     const findingOpts = { minConfidence: rc.minConfidence, isPlan: usePlan };
-    const escalated = escalateFindings(parsed0, findingOpts);
-    // Adversarial verify: refute weak blocking findings before posting (cuts false positives). +1 call only
-    // when the verdict blocks with inline comments; fail-open keeps the original review on a verify hiccup.
-    // Runs on the CHEAP verifyLlm (flash), not the pricey reviewer model — same material, lower cost.
-    const verified = await span('review.verify', () => verifyBlockingFindings({ llm: verifyLlm, cfg, parsed: escalated, material: user }));
+    // One part: review → escalate → verify. A non-JSON / verdict-less LLM reply is TRANSIENT (a reasoning model
+    // occasionally leaks malformed output or an empty json_object) — throw (not a terminal `skipped`) so the queue
+    // message is NACKed and redelivered: the re-run's LLM call usually returns valid JSON. The claim is released in
+    // finally so the retry re-claims; alreadyReviewed dedups on head SHA so a retry never double-posts.
+    // Finding ⇒ request_changes (deterministic) BEFORE verify, so escalated findings face the skeptic like any other
+    // blocker. Adversarial verify refutes weak blocking findings on the CHEAP verifyLlm, against the part's own material.
+    // Tools: every active requirement of the product (not only the selected or the fitting ones) + the checkout.
+    const toolCtx = {
+      requirements: requirements?.all ? selectActiveRequirements(requirements.all, { product: rc.product }) : (requirements?.items || []),
+      dir: workdir?.dir || null, maxBytes: toolCfg.maxResultBytes ?? 16000,
+      readDoc: docsRepoReader({ forge, token, cfg, rc }),
+    };
+    const toolBudget = Math.max(0, Math.min(toolCfg.maxTotalBytes ?? 120000, rc.maxPromptBytes - bytes));
+    let toolCalls = 0;
+    const reviewPart = async (material, label) => {
+      let fetched = '';
+      const raw = await span('review.llm', { 'review.part': label }, async (sl) => {
+        if (!toolsOn || !toolBudget) return llm(system, material);
+        const out = await reviewWithTools({ llm, system, user: material, ctx: toolCtx, maxRounds: toolCfg.maxRounds ?? 6, maxTotalBytes: toolBudget });
+        fetched = out.transcript;
+        toolCalls += out.calls;
+        sl.setAttributes({ 'review.tool_calls': out.calls });
+        return out.content;
+      });
+      const parsed0 = parseReviewJson(raw);
+      if (!parsed0) {
+        const preview = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || '<empty>';
+        throw new Error(`LLM returned non-JSON for ${full}#${prNumber} @ ${headSha} — retrying (preview: ${preview})`);
+      }
+      const escalated = escalateFindings(applyDeferred(parsed0, findingOpts), findingOpts);
+      const verified = await span('review.verify', () => verifyBlockingFindings({ llm: verifyLlm, cfg, parsed: escalated, material: material + fetchedSection(fetched) }));
+      return { parsed0, escalated, verified };
+    };
+    const conc = cfg.review?.parts?.concurrency ?? 3;
+    const results = await mapLimit(requests, conc, (r, i) => reviewPart(r.user, requests.length > 1 ? `${i + 1}/${requests.length}` : undefined));
+    let merged = results[0].verified;
+    let material = requests[0].user;
+    if (results.length > 1) {
+      // The synthesis pass: the review of the whole PR from the parts + findings that span parts (verified like any).
+      material = buildSynthesisUserMessage({ full, prNumber, files: reviewFiles, parts: partPlan.parts, reviews: results.map((r) => r.verified), prDescription });
+      const synth = await span('review.synthesis', () => reviewPart(material, 'synthesis')).catch((e) => {
+        console.warn(`docs-bot: synthesis pass failed for ${full}#${prNumber} — merging the parts without it: ${e.message}`);
+        return null;
+      });
+      merged = mergePartReviews(results.map((r) => r.verified), synth?.verified || null);
+      merged.summary = setVerdictLine(merged.summary, merged.verdict);
+    }
+    const parsed0 = results[0].parsed0;
+    const escalated = { escalated: results.some((r) => r.escalated.escalated), comments: results.flatMap((r) => r.escalated.comments || []) };
+    const verified = { comments: results.flatMap((r) => r.verified.comments || []) };
     // Human-call check: a remaining `comment` must be a GENUINE question for a human, else approve /
     // request_changes. +1 verifyLlm call only on a comment verdict; fail-open keeps the comment.
     const judged = await span('review.verify_human', async (sv) => {
-      const out = await verifyHumanCall({ llm: verifyLlm, cfg, parsed: verified, material: user, ...findingOpts });
+      const out = await verifyHumanCall({ llm: verifyLlm, cfg, parsed: merged, material, ...findingOpts });
       sv.setAttributes({ 'review.human_call': out.humanCall });
       return out;
     });
     // The deterministic checks have the last word: the skeptics above cannot refute them.
-    const cov = cfg.review?.coverage || {};
-    const gaps = coverageGaps(files, { maxChars: cfg.maxDiffChars, ignore: cov.ignore || [] });
-    const coverage = coverageFindings(gaps, { failClosed: cov.failClosed !== false, requirementsOmitted: requirementsOmitted(requirements) });
+    const gaps = partPlan
+      ? coverageGaps(reviewFiles, { ignore: cov.ignore || [], seen: seenFiles(partPlan.parts, partPlan.left) })
+      : coverageGaps(files, { maxChars: cfg.maxDiffChars, ignore: cov.ignore || [] });
+    // With tools every requirement is reachable (index + get_requirement): none is «not checked».
+    const reqOmitted = toolsOn && toolBudget ? 0 : requirementsOmitted(requirements);
+    const coverage = coverageFindings(gaps, { failClosed: cov.failClosed !== false, requirementsOmitted: reqOmitted });
     const parsed = applyDeterministic(judged, mergeFindings(usePlan ? planGateFindings(gates?.gates, gates?.source) : acFindings(ac), coverage));
 
     const { verdict, event, comments, conclusion, ambiguous } = mapVerdictToGithub(parsed, rc);
     const composed = await composeBody({ forge, token, full, baseRef, rc, files, verdict, parsed });
     const { mention } = composed;
     // The block line already lists the unseen files; the note keeps the list only when the gate is off.
-    const body = composed.body + coverageNote({ omitted: coverage.block.length ? [] : diffOmittedFiles(files, cfg.maxDiffChars), dropped });
+    const body = composed.body + coverageNote({ omitted: coverage.block.length ? [] : gaps.unseen, dropped });
 
     await span('review.post', {
       'review.verdict': verdict, 'review.comments': comments.length,
-      'review.unseen_files': gaps.unseen.length, 'review.requirements_omitted': requirementsOmitted(requirements),
+      'review.unseen_files': gaps.unseen.length, 'review.requirements_omitted': reqOmitted, 'review.tool_calls': toolCalls,
     }, async () => {
       await forge.createReview(token, full, prNumber, { event, body, comments, commitId: headSha });
       if (mention.length) await forge.requestReviewers(token, full, prNumber, mention);
@@ -1309,14 +1497,18 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
     });
     return {
       pr: prNumber, mode: usePlan ? 'plan' : 'code', docKinds: usePlan ? doc.kinds : undefined, verdict, llmVerdict: parsed0.verdict, comments: comments.length, ambiguous,
+      parts: requests.length,
       escalated: !!escalated.escalated, verified: escalated.comments?.length !== verified.comments?.length, humanCall: parsed.humanCall,
       thread: !!priorThread, reReview: force, checked: !!rc.checkName, contract: contractSource,
       planGate: gates ? gates.gates.map((g) => ({ path: g.path, blocked: g.blocked, missing: g.missing.map((m) => m.id) })) : undefined,
       ac: ac ? { slug: ac.slug, missing: ac.missing?.map((m) => m.ac), unknown: ac.unknown?.map((u) => u.ref), skipped: ac.skipped, error: ac.error } : undefined,
       norm: norm ? { records: norm.items?.map((r) => `${r.domain}/${r.id}`), omitted: norm.omitted, error: norm.error } : undefined,
-      coverage: { unseen: gaps.unseen, blocked: coverage.block.length > 0, requirementsOmitted: requirementsOmitted(requirements) },
+      coverage: { unseen: gaps.unseen, blocked: coverage.block.length > 0, requirementsOmitted: reqOmitted },
+      toolCalls,
+      surfaces: surf ? { selected: surf.filter ? surf.surfaces : null, unmapped: surf.unmapped?.length || 0, error: surf.error } : undefined,
     };
   } finally {
+    if (workdir) await workdir.close().catch(() => {});
     // Release on success AND on a transient throw so a redelivery re-claims; a crash (no release) heals via staleMs.
     if (stateToken) await span('review.release', () => forge.releaseReview(stateToken, cfg, dedupKey));
   }
@@ -1411,18 +1603,44 @@ export async function handleReviewCommand({ payload, llm, verifyLlm, cfg, appId,
 // Code-review material from ONE clone at head: whole changed-file bodies + the reuse index (identifiers the
 // PR introduces that already exist elsewhere). Budgets prefer review.* over the card path's clone.* so raising
 // review context does not bloat card generation. Reuses the card path's repo-size pre-flight guard.
-async function gatherCodeMaterial({ forge, token, cfg, full, headSha, files, scanAc = false, scanNorm = false }) {
-  const maxRepoKB = cfg.clone?.maxRepoKB ?? Infinity;
-  const enabled = cfg.clone?.enabled !== false && (!Number.isFinite(maxRepoKB) || (await forge.repoSizeKB(token, full)) <= maxRepoKB);
-  if (!enabled) return { checkoutFiles: '', reuseIndex: '', acScan: null, normIds: null };
+// `parts` (review in parts): the changed-file bodies and the reuse index per part — each part's request carries its
+// own files only. One clone serves them all.
+async function gatherCodeMaterial({ forge, token, cfg, full, headSha, files, parts = [files], scanAc = false, scanNorm = false, dir = null }) {
+  const enabled = dir || (await cloneAllowed({ forge, token, cfg, full }));
+  if (!enabled) return { checkoutFiles: parts.map(() => ''), reuseIndex: parts.map(() => ''), acScan: null, normIds: null };
   const maxFileBytes = cfg.review?.maxFileBytes ?? cfg.clone?.maxFileBytes ?? 20000;
   const maxTotalBytes = cfg.review?.maxTotalBytes ?? cfg.clone?.maxTotalBytes ?? 300000;
-  return withRepoClone({ forge, token, full, ref: headSha }, (dir) => ({
-    checkoutFiles: readChangedFiles(dir, files, { maxFileBytes, maxTotalBytes }),
-    reuseIndex: cfg.review?.reuseGrep === false ? '' : gatherReuseIndex(dir, files, { maxTotalBytes: cfg.review?.reuseIndexBytes ?? 40000 }),
+  const uniq = (part) => [...new Map(part.map((f) => [f.filename, f])).values()]; // a split file's pieces → one body
+  const read = (dir) => ({
+    checkoutFiles: parts.map((part) => readChangedFiles(dir, uniq(part), { maxFileBytes, maxTotalBytes })),
+    reuseIndex: parts.map((part) => (cfg.review?.reuseGrep === false ? '' : gatherReuseIndex(dir, uniq(part), { maxTotalBytes: cfg.review?.reuseIndexBytes ?? 40000 }))),
     acScan: scanAc ? scanAcTags(dir) : null, // the whole head checkout, not only the diff
     normIds: scanNorm ? touchedCandidates({ files, readText: (p) => readCheckoutText(dir, p) }) : null,
-  }));
+  });
+  return dir ? read(dir) : withRepoClone({ forge, token, full, ref: headSha }, read);
+}
+
+async function cloneAllowed({ forge, token, cfg, full }) {
+  const maxRepoKB = cfg.clone?.maxRepoKB ?? Infinity;
+  return cfg.clone?.enabled !== false && (!Number.isFinite(maxRepoKB) || (await forge.repoSizeKB(token, full)) <= maxRepoKB);
+}
+
+// Files the forge sent without a patch although they change lines (GitHub drops a large file's patch) get it from
+// git: a depth-1 fetch of the merge base and the head, `git diff`. Best-effort: a failure leaves them patch-less
+// (the coverage gate then blocks). Forgejo builds every patch from the PR's .diff already.
+async function fillMissingPatches({ forge, token, cfg, full, pr, headSha, files, ignored }) {
+  const missing = (files || []).filter((f) => !f.patch && (f.additions || 0) + (f.deletions || 0) > 0 && !ignored(f.filename));
+  if (!missing.length || typeof forge.compare !== 'function' || !(await cloneAllowed({ forge, token, cfg, full }))) return files;
+  try {
+    const cmp = await forge.compare(token, full, pr.base?.sha, headSha);
+    const base = cmp?.merge_base_commit?.sha;
+    if (!base) return files;
+    const byName = new Map(parseUnifiedDiff(await diffCommits({ token, full, base, head: headSha })).map((f) => [f.filename, f]));
+    return files.map((f) => (!f.patch && byName.get(f.filename)?.patch ? { ...f, patch: byName.get(f.filename).patch } : f));
+  } catch (e) {
+    console.warn(`docs-bot: could not fill missing patches for ${full} — they stay unseen: ${e.message}`);
+    return files;
+  }
 }
 
 function readCheckoutText(dir, path) {
@@ -1430,6 +1648,19 @@ function readCheckoutText(dir, path) {
     return readFileSync(join(dir, path), 'utf8');
   } catch {
     return null;
+  }
+}
+
+// The surfaces a code PR touches (spec-binding.yaml `surfaces:` at head + the body's `Surfaces:` line). Best-effort:
+// a failure → {error}, and the review keeps every requirement.
+async function gatherSurfaces({ forge, token, cfg, full, headSha, files, pr }) {
+  const q = cfg.review?.norm || {};
+  try {
+    const map = await loadSurfaceMap({ token, full, headSha, bindingFile: q.bindingFile || BINDING_FILE, read: forge.fileContent });
+    return prSurfaces({ files, map, declared: declaredSurfaces(pr?.body) });
+  } catch (e) {
+    console.warn(`docs-bot: surface map unreadable for ${full} — keeping every requirement: ${e.message}`);
+    return { error: e.message, filter: false, surfaces: [], unmapped: [] };
   }
 }
 
