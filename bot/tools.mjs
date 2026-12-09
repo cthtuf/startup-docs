@@ -28,6 +28,14 @@ export const TOOL_DEFS = [
   {
     type: 'function',
     function: {
+      name: 'read_docs',
+      description: 'A file of the product docs repository (where requirements and plans live), e.g. plans/<name>.md, with line numbers. Use it to read the plan a PR implements — e.g. to check whether the plan leaves a requirement to a later slice.',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'read_file',
       description: 'A file of the repository at the PR head, with line numbers. Optional 1-based line range.',
       parameters: {
@@ -71,7 +79,10 @@ function inside(dir, path) {
 
 const reqText = (r) => `### ${r.id} — ${r.title}${r.domain ? ` (${r.domain})` : ''}\n${r.body}`;
 
-// Run one tool call → its text result. ctx: { requirements: [active requirement], dir: checkout or null, maxBytes }.
+const numbered = (text, max) => cut(String(text).split('\n').map((l, i) => `${i + 1}: ${l}`).join('\n'), max);
+
+// Run one tool call → its text result (a promise for read_docs). ctx: { requirements: [active requirement],
+// dir: checkout or null, readDoc: async (path) → text | null (the product docs repo), maxBytes }.
 export function runTool(name, args, ctx) {
   const max = ctx.maxBytes ?? 16000;
   const a = args || {};
@@ -90,6 +101,15 @@ export function runTool(name, args, ctx) {
         return words.every((w) => hay.includes(w));
       });
       return hits.length ? cut(hits.map((r) => `${r.id} — ${r.title}`).join('\n'), max) : 'no requirement matches';
+    }
+    case 'read_docs': {
+      const path = String(a.path || '').replace(/^\/+/, '');
+      if (!ctx.readDoc) return 'no product docs repository for this review';
+      if (!path || path.split('/').includes('..')) return `no such file: ${a.path}`;
+      return Promise.resolve(ctx.readDoc(path)).then(
+        (text) => (text == null ? `no such file in the docs repository: ${path}` : numbered(text, max)),
+        (e) => `cannot read ${path}: ${String(e?.message || e).slice(0, 200)}`,
+      );
     }
     case 'read_file': {
       if (!ctx.dir) return 'no checkout of the repository for this review';
@@ -146,8 +166,8 @@ export function requirementsIndexSection(omitted) {
     omitted.map((r) => `- ${r.id} — ${r.title}${r.domain ? ` (${r.domain})` : ''}`).join('\n');
 }
 
-export const TOOLS_NOTE = '\n\n--- TOOLS ---\nYou may call the tools (get_requirement, search_requirements, read_file, grep, list_dir) before you answer: ' +
-  'read the requirements whose titles may concern this change, and the code around the diff when the diff alone does ' +
+export const TOOLS_NOTE = '\n\n--- TOOLS ---\nYou may call the tools (get_requirement, search_requirements, read_docs, read_file, grep, list_dir) before you answer: ' +
+  'read the requirements whose titles may concern this change, the plan the PR implements (read_docs), and the code around the diff when the diff alone does ' +
   'not settle a finding. Then answer with the review JSON only.';
 
 // The first balanced top-level JSON object in a text (string-aware), parsed — or null. A model may wrap the answer
@@ -198,7 +218,7 @@ export async function reviewWithTools({ llm, system, user, ctx, maxRounds = 6, m
       let args = {};
       try { args = JSON.parse(tc.function?.arguments || '{}'); } catch { /* a malformed call → empty args */ }
       const name = tc.function?.name;
-      const result = runTool(name, args, ctx);
+      const result = String(await runTool(name, args, ctx));
       calls += 1;
       total += result.length;
       onCall(name);

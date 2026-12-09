@@ -641,13 +641,18 @@ the span where it happened. Every `console.*` line goes to Loki with the `trace_
   shows up, the budget has drifted from the ingress limit (LiteLLM's `proxy-body-size`): consider adding `413` to the rule.
 - **Reviewer tools** (`review.tools`, `tools.mjs`; code review). The reviewer may call functions before it answers:
   `get_requirement(id)` and `search_requirements(query)` over every active requirement of the product (not only those
-  in the prompt), `read_file(path, lines)`, `grep(text, path)` and `list_dir(path)` over a clone of the PR head (no
+  in the prompt), `read_docs(path)` over the product docs repo (the plan a PR implements), `read_file(path, lines)`, `grep(text, path)` and `list_dir(path)` over a clone of the PR head (no
   escape from it). The prompt carries the requirements that fit `review.requirements.maxBytes` in full and an INDEX
   (`id — title`) of the rest, so none is out of reach. A bounded loop: at most `maxRounds` (6) tool rounds and
   `maxTotalBytes` (120000, never past `maxPromptBytes`) of results, each cut at `maxResultBytes` (16000); then the
   answer is asked for in JSON mode. The skeptic (verify) gets what the reviewer fetched, so a finding grounded on a
   fetched requirement is judged on the same text. Needs an OpenAI-compatible `tools` API behind the LLM gateway; a
   client without it, or `enabled: false`, → one plain call as before. Span attribute `review.tool_calls`.
+- **Deferred by plan** (`applyDeferred`). A requirement the plan a PR implements EXPLICITLY leaves to a later slice is
+  not a blocker in this PR: the reviewer marks the comment `"deferred": "<plan path> § <slice>"` (quoting the plan
+  line), the bot posts it as a 🗓️ note with severity minor, and a `request_changes` that rested only on such comments
+  becomes `approve` (`comment` if a human question remains). Without that line in the plan a violated requirement is a
+  finding as usual.
 - **Review in parts** (`review.parts`, `chunks.mjs`). A code PR whose diff is over `maxDiffChars` is split into parts
   of at most that size — files in path order, a file over the limit on hunk boundaries — up to `review.parts.max` (6)
   parts. Each part is a request of its own (the same rules, requirements and norm; the bodies of its own changed files;

@@ -26,7 +26,12 @@ try {
   spawnSync('git', ['-C', dir, 'add', 'src']);
   const ctx = { requirements: reqs, dir, maxBytes: 4000 };
 
-  ok(TOOL_DEFS.map((t) => t.function.name).join(',') === 'get_requirement,search_requirements,read_file,grep,list_dir', 'TOOL_DEFS: five tools');
+  ok(TOOL_DEFS.map((t) => t.function.name).join(',') === 'get_requirement,search_requirements,read_docs,read_file,grep,list_dir', 'TOOL_DEFS: six tools');
+  const docs = { ...ctx, readDoc: async (p) => (p === 'plans/x.md' ? '# Plan\n**C4** — window' : null) };
+  ok(await runTool('read_docs', { path: '/plans/x.md' }, docs) === '1: # Plan\n2: **C4** — window', 'read_docs: numbered file of the docs repo');
+  ok((await runTool('read_docs', { path: 'plans/none.md' }, docs)).startsWith('no such file in the docs') && (await runTool('read_docs', { path: '../x' }, docs)).startsWith('no such file'), 'read_docs: missing / .. refused');
+  ok(await runTool('read_docs', { path: 'p' }, ctx) === 'no product docs repository for this review', 'read_docs: no docs repo → said so');
+  ok((await runTool('read_docs', { path: 'p' }, { ...ctx, readDoc: async () => { throw new Error('403'); } })).startsWith('cannot read p: 403'), 'read_docs: a forge error is a result, not a throw');
   ok(runTool('get_requirement', { id: 'req-12' }, ctx).includes('numbers by code'), 'get_requirement: by id, case-insensitive');
   ok(runTool('get_requirement', { id: 'REQ-99' }, ctx).startsWith('no active requirement'), 'get_requirement: unknown id');
   ok(runTool('search_requirements', { query: 'calc_form numbers' }, ctx) === 'REQ-12 — Deterministic calculation', 'search_requirements: all words, surfaces included');
