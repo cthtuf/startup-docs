@@ -638,9 +638,18 @@ the span where it happened. Every `console.*` line goes to Loki with the `trace_
   (bytes of the JSON body, default 600000; above it the reuse index and then the file bodies are dropped, and if even the diff
   does not fit — a "needs a human" comment without an LLM call), reuse-index lines are cut at 300 characters. If `413` still
   shows up, the budget has drifted from the ingress limit (LiteLLM's `proxy-body-size`): consider adding `413` to the rule.
+- **Review in parts** (`review.parts`, `chunks.mjs`). A code PR whose diff is over `maxDiffChars` is split into parts
+  of at most that size — files in path order, a file over the limit on hunk boundaries — up to `review.parts.max` (6)
+  parts. Each part is a request of its own (the same rules, requirements and norm; the bodies of its own changed files;
+  a `REVIEW IN PARTS` section with the PR's whole file list), reviewed and verified like a whole PR, at most
+  `review.parts.concurrency` (3) at a time. A synthesis request then writes the review of the whole PR from the parts'
+  summaries and findings, adding only findings that span parts; the verdict is the worst one. Files GitHub sent without
+  a patch get it from git (a depth-1 fetch of the merge base and the head). Cost: parts + 1 reviewer calls. Span
+  attribute `review.parts`; `review.parts.enabled: false` → one request, as before.
 - **Coverage fails closed** (`review.coverage`). A changed file the bot did not see — its patch cut by `maxDiffChars`, or no
   patch from the forge for a file that changes lines (GitHub drops the patch of a large file) — turns the verdict into
-  `request_changes` with the list of those files: the bot never approves what it has not read. Lockfiles, binaries,
+  `request_changes` with the list of those files: the bot never approves what it has not read. With review in parts,
+  unseen means beyond `review.parts.max` parts or without a patch even from git. Lockfiles, binaries,
   snapshots and minified bundles are excluded by a built-in list; `review.coverage.ignore` (CODEOWNERS-style globs) adds a
   repo's own generated paths; a pure rename does not count. `review.coverage.failClosed: false` keeps only the note.
   Requirements cut by `review.requirements.maxBytes` are a note, not a block. Span attributes `review.unseen_files`,

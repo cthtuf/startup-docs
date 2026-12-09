@@ -815,11 +815,11 @@ const cleanMerge = (over = {}) => ({
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
   const contract = Buffer.from('rules\n## Output\n{"verdict": "approve"}').toString('base64');
   const APPROVE_JSON = JSON.stringify({ verdict: 'approve', summary: 'OK.\n\nVerdict: no changes required.', comments: [] });
-  const run = async ({ fx = cleanMerge(), reviews = [approvedAt('a1')], comments = [], repo = {}, llm: llmImpl, command = false, lastAttempt = false, requirements, noContract = false } = {}) => {
+  const run = async ({ fx = cleanMerge(), reviews = [approvedAt('a1')], comments = [], repo = {}, llm: llmImpl, command = false, lastAttempt = false, requirements, noContract = false, prFiles = null, top = {}, reviewCfg = {} } = {}) => {
     const posted = [];
     const prompts = [];
     let llmCalls = 0;
-    const llm = async (system, user) => { llmCalls += 1; prompts.push(user); return llmImpl ? llmImpl() : APPROVE_JSON; };
+    const llm = async (system, user) => { llmCalls += 1; prompts.push(user); return llmImpl ? llmImpl(user) : APPROVE_JSON; };
     globalThis.fetch = async (url, init = {}) => {
       const u = String(url);
       const m = init.method || 'GET';
@@ -835,7 +835,7 @@ const cleanMerge = (over = {}) => ({
       if (u.includes('/issues/comments/1/reactions') && m === 'POST') { posted.push({ kind: 'reaction', ...JSON.parse(init.body) }); return reply(201, {}); }
       if (u.includes('/issues/5/comments')) return reply(200, comments);
       if (u.includes('/pulls/5/comments')) return reply(200, []);
-      if (u.includes('/pulls/5/files')) return reply(200, [{ filename: 'src/x.js', status: 'modified', patch: PATCH_H }]);
+      if (u.includes('/pulls/5/files')) return reply(200, prFiles || [{ filename: 'src/x.js', status: 'modified', patch: PATCH_H }]);
       const gc = /\/git\/commits\/(\w+)$/.exec(u);
       if (gc) return fx.commits[gc[1]] ? reply(200, fx.commits[gc[1]]) : reply(404, {});
       const cmp = /\/compare\/(.+)$/.exec(u);
@@ -846,8 +846,8 @@ const cleanMerge = (over = {}) => ({
       return reply(404, { message: `unexpected ${m} ${u}` });
     };
     const ccfg = {
-      ...cfg, stateRepo: 'acme/docs', stateBranch: 'doc-bot/state', clone: { enabled: false },
-      review: { ...cfg.review, contractSource: noContract ? null : { repo: 'acme/dev-kit', path: 'c.md', ref: 'main' }, requirements },
+      ...cfg, stateRepo: 'acme/docs', stateBranch: 'doc-bot/state', clone: { enabled: false }, ...top,
+      review: { ...cfg.review, contractSource: noContract ? null : { repo: 'acme/dev-kit', path: 'c.md', ref: 'main' }, requirements, ...reviewCfg },
       repos: { 'on-repo': { review: { enabled: true, ...repo } } },
     };
     try {
@@ -897,6 +897,26 @@ const cleanMerge = (over = {}) => ({
   ok(pn.threw && /need repo \+ path; repo beta\/kit/.test(pn.threw.message) && pn.llmCalls === 0,
     'e2e contract: per-repo repo with no instance path → half-configured → throws naming the repo (as a half-configured config does)');
 
+  // Review in parts: a diff over maxDiffChars is split; each part is reviewed, then a synthesis pass.
+  const bigPatch = (n) => `@@ -1,1 +1,${n} @@\n${Array.from({ length: n }, (_, i) => `+line ${i}`).join('\n')}`;
+  const bigFiles = ['src/a.js', 'src/b.js', 'src/c.js'].map((filename) => ({ filename, status: 'modified', additions: 60, deletions: 0, patch: bigPatch(60) }));
+  const bigPr = { reviews: [], fx: { commits: {}, compares: {} }, prFiles: bigFiles, top: { maxDiffChars: 900 } };
+  const parts = await run({ ...bigPr, command: true });
+  const partPrompts = parts.prompts.filter((p) => p.includes('REVIEW IN PARTS: this is part'));
+  ok(!parts.threw && parts.out.result.parts === 3 && partPrompts.length === 3, 'e2e parts: 3 files over maxDiffChars → 3 part requests');
+  ok(parts.prompts.some((p) => p.includes('FINAL PASS OF A REVIEW IN PARTS')) && parts.llmCalls === 4, 'e2e parts: + one synthesis request');
+  ok(review(parts)?.event === 'APPROVE' && !parts.out.result.coverage.unseen.length, 'e2e parts: every file seen → the approve stands');
+  ok(partPrompts.every((p) => (p.match(/^### src\//gm) || []).length === 1), 'e2e parts: each part carries only its own file');
+  const finding = JSON.stringify({ verdict: 'request_changes', summary: 'Bug.\n\nVerdict: changes required.', comments: [{ path: 'src/b.js', line: 3, body: 'bug', severity: 'major', confidence: 95 }] });
+  const keepAll = JSON.stringify({ keep: [0], drop: [] });
+  const oneBad = await run({ ...bigPr, command: true, llm: (u) => (u.includes('FINDINGS TO VERIFY') ? keepAll : u.includes('[this part] src/b.js') ? finding : APPROVE_JSON) });
+  ok(review(oneBad)?.event === 'REQUEST_CHANGES' && review(oneBad).comments.some((c) => c.path === 'src/b.js'), 'e2e parts: a finding in one part → request_changes with its comment');
+  const capped = await run({ ...bigPr, command: true, reviewCfg: { parts: { max: 1 } } });
+  ok(review(capped)?.event === 'REQUEST_CHANGES' && capped.out.result.coverage.unseen.join(',') === 'src/b.js,src/c.js' && capped.llmCalls === 1,
+    'e2e parts: over review.parts.max → the rest is unseen → fail closed');
+  const off = await run({ ...bigPr, command: true, reviewCfg: { coverage: { failClosed: false }, parts: { max: 1 } } });
+  ok(review(off)?.event === 'APPROVE', 'e2e parts: coverage.failClosed=false → the note only');
+
   // LLM unavailable. A fresh PR (no approval yet) → the full review runs and hits the LLM error.
   const fresh = { reviews: [], fx: { commits: {}, compares: {} } };
   const t402 = await run({ ...fresh, llm: () => { throw new LlmError('LLM -> 402 x', { status: 402, terminal: true, reason: '402 Insufficient Balance' }); } });
@@ -911,16 +931,16 @@ const cleanMerge = (over = {}) => ({
   ok(!last.threw && last.posted.filter((p) => p.kind === 'comment').length === 1 && last.out.results[0].outcome === 'llm_unavailable', 'e2e llm: 503 on the last attempt → comment, acknowledged');
   const mid = await run({ ...fresh, llm: e503, lastAttempt: false });
   ok(mid.threw instanceof LlmError && !mid.posted.length, 'e2e llm: 503 not on the last attempt → throw (queue retries), no comment');
-  const cmd402 = await run({ ...fresh, command: true, llm: () => { throw new LlmError('LLM -> 402', { status: 402, terminal: true, reason: '402 Insufficient Balance' }); } });
+  const cmd402 = await run({ ...bigPr, command: true, llm: () => { throw new LlmError('LLM -> 402', { status: 402, terminal: true, reason: '402 Insufficient Balance' }); } });
   ok(!cmd402.threw && cmd402.out.result.outcome === 'llm_unavailable' && cmd402.posted.filter((p) => p.kind === 'comment').length === 1, 'e2e llm: /docs-review hitting 402 → the same comment');
   ok(cmd402.posted.some((p) => p.kind === 'reaction' && p.content === 'eyes'), 'e2e command: 👀 reaction on the command comment');
   const e413 = () => { throw new LlmError('LLM -> 413 <html>', { status: 413, terminal: true, reason: '413 Request Entity Too Large' }); };
   const g413 = await run({ ...fresh, llm: e413 });
   const c413 = g413.posted.filter((p) => p.kind === 'comment');
   ok(!g413.threw && c413.length === 1 && c413[0].body.includes('413 Request Entity Too Large'), 'e2e llm: 413 → terminal at once (no retry delays), one comment');
-  const cmdAfter = await run({ ...fresh, command: true, comments: c413.map((x) => ({ user: BOT, body: x.body })), llm: e413 });
+  const cmdAfter = await run({ ...bigPr, command: true, comments: c413.map((x) => ({ user: BOT, body: x.body })), llm: e413 });
   ok(!cmdAfter.threw && cmdAfter.posted.filter((p) => p.kind === 'comment').length === 1, 'e2e command: after an «LLM unavailable» note on this head the command STILL gets a reply (was silent for hours)');
-  const big = await run({ ...fresh, command: true, repo: { maxPromptBytes: 10 } });
+  const big = await run({ ...bigPr, command: true, repo: { maxPromptBytes: 10 } });
   ok(!big.threw && big.llmCalls === 0 && big.posted.filter((p) => p.kind === 'comment').some((p) => p.body.includes(PROMPT_TOO_LARGE_MARKER)), 'e2e budget: prompt over review.maxPromptBytes → no LLM call, explicit comment asking a human');
 }
 

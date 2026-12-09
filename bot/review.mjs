@@ -45,6 +45,9 @@ import { buildDiffText, readChangedFiles, readNamedFiles, gatherReuseIndex, LlmE
 import { createGithubForge } from './forge/github.mjs';
 import { isBotUser } from './forge/common.mjs';
 import { span } from './telemetry.mjs';
+import { planParts, seenFiles, partDiffText, partSection, mergePartReviews, buildSynthesisUserMessage, mapLimit } from './chunks.mjs';
+import { parseUnifiedDiff } from './forge/forgejo.mjs';
+import { diffCommits } from './clone.mjs';
 import { planGate, parseAcTable, acCoverage, planRefOf, scanAcTags } from './ac.mjs';
 import { loadBinding, loadNormSlice, touchedCandidates, renderNormSection, sliceRecords, loadSurfaceMap, BINDING_FILE } from './norm.mjs';
 import { t, fillPrompt, verdictLines, VERDICT_PREFIX } from './i18n.mjs';
@@ -465,7 +468,7 @@ function codeownersGlobToRe(pattern) {
   return new RegExp((anchored ? '^' : '(^|/)') + re + (dirAll.endsWith('**') ? '' : '(/|$)'));
 }
 
-export function buildReviewUserMessage({ full, prNumber, baseRef, headSha, reviewMd, requirements, norm = '', acCheck = '', diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription }) {
+export function buildReviewUserMessage({ full, prNumber, baseRef, headSha, reviewMd, requirements, norm = '', acCheck = '', part = '', diffText, checkoutFiles, reuseIndex, extraContext, priorThread, prDescription }) {
   const overlay = reviewMd
     ? `--- REPO REVIEW.md (overlay; base branch ${baseRef}) ---\n${reviewMd}`
     : '--- REPO REVIEW.md ---\n(none — apply the common contract only)';
@@ -474,7 +477,7 @@ export function buildReviewUserMessage({ full, prNumber, baseRef, headSha, revie
     ? `\n\n--- REUSE INDEX (identifiers this PR INTRODUCES that ALREADY EXIST elsewhere in the repo — inspect for the reuse-over-reinvent lens; each hit is a candidate the PR may be duplicating) ---\n${reuseIndex}`
     : '';
   return `Repository: ${full} (PR #${prNumber}, base ${baseRef}, head ${String(headSha).slice(0, 12)})\n\n` +
-    `${overlay}${renderRequirementsSection(requirements)}${norm}${acCheck}${prDescriptionSection(prDescription)}${priorThreadSection(priorThread)}${reReviewSection(extraContext)}\n\n--- CODE DIFF ---\n${diffText}${files}${reuse}`;
+    `${overlay}${renderRequirementsSection(requirements)}${norm}${acCheck}${prDescriptionSection(prDescription)}${priorThreadSection(priorThread)}${reReviewSection(extraContext)}${part}\n\n--- CODE DIFF ---\n${diffText}${files}${reuse}`;
 }
 
 // Earlier bot reviews + the human discussion on the PR (gathered on EVERY review) — so a repeat review builds
@@ -1161,10 +1164,16 @@ export const DEFAULT_COVERAGE_IGNORE = [
   '*.woff', '*.woff2', '*.ttf', '*.otf', '*.eot', '*.mp3', '*.mp4', '*.webm', '*.docx', '*.xlsx', '*.pptx', '*.bin',
 ];
 // `ignore` ADDS to DEFAULT_COVERAGE_IGNORE (a repo lists its own generated paths without restating the lockfiles).
-export function coverageGaps(files, { maxChars, ignore = [] } = {}) {
+// filename → excluded from coverage (DEFAULT_COVERAGE_IGNORE + review.coverage.ignore). Pure.
+export function coverageIgnored(ignore = []) {
   const res = [...DEFAULT_COVERAGE_IGNORE, ...(ignore || [])].map(codeownersGlobToRe);
-  const ignored = (f) => res.some((re) => re.test(f));
-  const cut = new Set(diffOmittedFiles(files, maxChars));
+  return (name) => res.some((re) => re.test(name));
+}
+
+// `seen` (a Set, from the review in parts): the files every piece of which a part carried — then nothing else counts.
+export function coverageGaps(files, { maxChars, ignore = [], seen = null } = {}) {
+  const ignored = coverageIgnored(ignore);
+  const cut = seen ? new Set((files || []).map((f) => f.filename).filter((n) => !seen.has(n))) : new Set(diffOmittedFiles(files, maxChars));
   const unseen = [];
   for (const f of files || []) {
     if (ignored(f.filename)) continue;
@@ -1246,6 +1255,10 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
     const diffText = buildDiffText(files, cfg.maxDiffChars);
     const prDescription = prDescriptionOf(pr);
     let system, user, contractSource = null, requirements = null, dropped = [], gates = null, ac = null, norm = null, surf = null;
+    // One request per part (code review in parts); a plan review and a PR that fits are one request.
+    let requests = null, reviewFiles = files, partPlan = null;
+    const cov = cfg.review?.coverage || {};
+    const ignored = coverageIgnored(cov.ignore || []);
     await span('review.material', { 'review.mode': usePlan ? 'plan' : 'code', 'review.doc_kinds': usePlan ? doc.kinds.join(',') : undefined, 'review.files': files.length }, async (sm) => {
       if (usePlan) {
         // Ground on the PLAN + the ecosystem it must conform to + components.md (what already exists) — not code.
@@ -1273,7 +1286,14 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
         ac = await span('review.ac', () => gatherAcPlan({ forge, token, cfg, rc, full, pr }));
         // Norm slice: the service's spec-binding.yaml at head → the records the diff touches, at the pinned docs SHA.
         const binding = await gatherBinding({ forge, token, cfg, full, headSha });
-        const { checkoutFiles, reuseIndex, acScan, normIds } = await gatherCodeMaterial({ forge, token, cfg, full, headSha, files, scanAc: !!ac?.rows, scanNorm: !!binding?.docsSha });
+        // Review in parts: every changed line reaches the reviewer — the PR is split into parts of maxDiffChars.
+        reviewFiles = await span('review.patches', () => fillMissingPatches({ forge, token, cfg, full, pr, headSha, files, ignored }));
+        const pc = cfg.review?.parts || {};
+        partPlan = planParts(reviewFiles, { maxChars: cfg.maxDiffChars, maxParts: pc.enabled === false ? 1 : (pc.max ?? 6), skip: ignored });
+        const parts = partPlan.parts.length ? partPlan.parts : [null];
+        const { checkoutFiles, reuseIndex, acScan, normIds } = await gatherCodeMaterial({
+          forge, token, cfg, full, headSha, files: reviewFiles, parts: parts.map((part) => part || reviewFiles), scanAc: !!ac?.rows, scanNorm: !!binding?.docsSha,
+        });
         norm = binding?.docsSha
           ? await span('review.norm', () => gatherNorm({ forge, cfg, binding, touched: normIds || touchedCandidates({ files }) }))
           : binding;
@@ -1285,17 +1305,26 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
         contractSource = contract.source;
         const normText = renderNormSection(norm);
         const acCheck = acSection(ac, full.split('/').pop());
-        const fit = fitReviewPrompt({
-          system, maxBytes: rc.maxPromptBytes, checkoutFiles, reuseIndex,
-          build: (m) => buildReviewUserMessage({ full, prNumber, baseRef, headSha, reviewMd, requirements, norm: normText, acCheck, diffText, extraContext, priorThread, prDescription, ...m }),
+        requests = parts.map((part, i) => {
+          const fit = fitReviewPrompt({
+            system, maxBytes: rc.maxPromptBytes, checkoutFiles: checkoutFiles[i], reuseIndex: reuseIndex[i],
+            build: (m) => buildReviewUserMessage({
+              full, prNumber, baseRef, headSha, reviewMd, requirements, norm: normText, acCheck, extraContext, priorThread, prDescription,
+              part: part ? partSection({ index: i, total: parts.length, part, files: reviewFiles }) : '',
+              diffText: part ? partDiffText(part) : diffText, // no reviewable part (only lockfiles/binaries) → the plain diff
+              ...m,
+            }),
+          });
+          return { user: fit.user, dropped: fit.dropped };
         });
-        user = fit.user;
-        dropped = fit.dropped;
+        user = requests[0].user;
+        dropped = [...new Set(requests.flatMap((r) => r.dropped))];
       }
       sm.setAttributes({
         'review.prompt_chars': system.length + user.length, 'review.prompt_bytes': promptBytes(system, user),
         'review.contract': contractSource || undefined, 'review.requirements': requirementsAttr(requirements),
         'review.surfaces': surfacesAttr(surf),
+        'review.parts': requests ? requests.length : undefined,
         'review.dropped': dropped.join(',') || undefined,
         'review.plan_gate': gates ? (gates.gates.some((g) => g.blocked) ? 'blocked' : gates.gates.some((g) => g.missing.length) ? 'exception' : 'pass') : undefined,
         'review.ac': ac ? (ac.error ? 'error' : ac.skipped ? 'skipped' : ac.missing.length || ac.unknown.length ? 'missing' : 'ok') : undefined,
@@ -1305,37 +1334,56 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
 
     // Still over the budget (the diff + rules + thread alone) → no LLM call (a 413 / context overflow is certain):
     // say so in the PR once per head (always on the review command) and ask a human, instead of failing silently.
-    const bytes = promptBytes(system, user);
+    requests = requests || [{ user, dropped }];
+    const bytes = Math.max(...requests.map((r) => promptBytes(system, r.user)));
     if (bytes > rc.maxPromptBytes) return promptTooLarge({ forge, token, cfg, rc, full, prNumber, headSha, bytes, force });
 
-    const raw = await span('review.llm', () => llm(system, user));
-    const parsed0 = parseReviewJson(raw);
-    // A non-JSON / verdict-less LLM reply is TRANSIENT (a reasoning model occasionally leaks malformed output or
-    // an empty json_object) — throw (not a terminal `skipped`) so the queue message is NACKed and redelivered:
-    // the re-run's LLM call usually returns valid JSON. The claim is released in finally so the retry re-claims;
-    // alreadyReviewed dedups on head SHA so a retry never double-posts; maxReceiveCount→DLQ backstops a broken model.
-    if (!parsed0) {
-      const preview = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || '<empty>';
-      throw new Error(`LLM returned non-JSON for ${full}#${prNumber} @ ${headSha} — retrying (preview: ${preview})`);
-    }
-    // Finding ⇒ request_changes (deterministic): a `comment` carrying a blocker/major finding goes to the author
-    // as request_changes — BEFORE verify, so those findings face the skeptic like any other blocker.
     const findingOpts = { minConfidence: rc.minConfidence, isPlan: usePlan };
-    const escalated = escalateFindings(parsed0, findingOpts);
-    // Adversarial verify: refute weak blocking findings before posting (cuts false positives). +1 call only
-    // when the verdict blocks with inline comments; fail-open keeps the original review on a verify hiccup.
-    // Runs on the CHEAP verifyLlm (flash), not the pricey reviewer model — same material, lower cost.
-    const verified = await span('review.verify', () => verifyBlockingFindings({ llm: verifyLlm, cfg, parsed: escalated, material: user }));
+    // One part: review → escalate → verify. A non-JSON / verdict-less LLM reply is TRANSIENT (a reasoning model
+    // occasionally leaks malformed output or an empty json_object) — throw (not a terminal `skipped`) so the queue
+    // message is NACKed and redelivered: the re-run's LLM call usually returns valid JSON. The claim is released in
+    // finally so the retry re-claims; alreadyReviewed dedups on head SHA so a retry never double-posts.
+    // Finding ⇒ request_changes (deterministic) BEFORE verify, so escalated findings face the skeptic like any other
+    // blocker. Adversarial verify refutes weak blocking findings on the CHEAP verifyLlm, against the part's own material.
+    const reviewPart = async (material, label) => {
+      const raw = await span('review.llm', { 'review.part': label }, () => llm(system, material));
+      const parsed0 = parseReviewJson(raw);
+      if (!parsed0) {
+        const preview = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || '<empty>';
+        throw new Error(`LLM returned non-JSON for ${full}#${prNumber} @ ${headSha} — retrying (preview: ${preview})`);
+      }
+      const escalated = escalateFindings(parsed0, findingOpts);
+      const verified = await span('review.verify', () => verifyBlockingFindings({ llm: verifyLlm, cfg, parsed: escalated, material }));
+      return { parsed0, escalated, verified };
+    };
+    const conc = cfg.review?.parts?.concurrency ?? 3;
+    const results = await mapLimit(requests, conc, (r, i) => reviewPart(r.user, requests.length > 1 ? `${i + 1}/${requests.length}` : undefined));
+    let merged = results[0].verified;
+    let material = requests[0].user;
+    if (results.length > 1) {
+      // The synthesis pass: the review of the whole PR from the parts + findings that span parts (verified like any).
+      material = buildSynthesisUserMessage({ full, prNumber, files: reviewFiles, parts: partPlan.parts, reviews: results.map((r) => r.verified), prDescription });
+      const synth = await span('review.synthesis', () => reviewPart(material, 'synthesis')).catch((e) => {
+        console.warn(`docs-bot: synthesis pass failed for ${full}#${prNumber} — merging the parts without it: ${e.message}`);
+        return null;
+      });
+      merged = mergePartReviews(results.map((r) => r.verified), synth?.verified || null);
+      merged.summary = setVerdictLine(merged.summary, merged.verdict);
+    }
+    const parsed0 = results[0].parsed0;
+    const escalated = { escalated: results.some((r) => r.escalated.escalated), comments: results.flatMap((r) => r.escalated.comments || []) };
+    const verified = { comments: results.flatMap((r) => r.verified.comments || []) };
     // Human-call check: a remaining `comment` must be a GENUINE question for a human, else approve /
     // request_changes. +1 verifyLlm call only on a comment verdict; fail-open keeps the comment.
     const judged = await span('review.verify_human', async (sv) => {
-      const out = await verifyHumanCall({ llm: verifyLlm, cfg, parsed: verified, material: user, ...findingOpts });
+      const out = await verifyHumanCall({ llm: verifyLlm, cfg, parsed: merged, material, ...findingOpts });
       sv.setAttributes({ 'review.human_call': out.humanCall });
       return out;
     });
     // The deterministic checks have the last word: the skeptics above cannot refute them.
-    const cov = cfg.review?.coverage || {};
-    const gaps = coverageGaps(files, { maxChars: cfg.maxDiffChars, ignore: cov.ignore || [] });
+    const gaps = partPlan
+      ? coverageGaps(reviewFiles, { ignore: cov.ignore || [], seen: seenFiles(partPlan.parts, partPlan.left) })
+      : coverageGaps(files, { maxChars: cfg.maxDiffChars, ignore: cov.ignore || [] });
     const coverage = coverageFindings(gaps, { failClosed: cov.failClosed !== false, requirementsOmitted: requirementsOmitted(requirements) });
     const parsed = applyDeterministic(judged, mergeFindings(usePlan ? planGateFindings(gates?.gates, gates?.source) : acFindings(ac), coverage));
 
@@ -1343,7 +1391,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
     const composed = await composeBody({ forge, token, full, baseRef, rc, files, verdict, parsed });
     const { mention } = composed;
     // The block line already lists the unseen files; the note keeps the list only when the gate is off.
-    const body = composed.body + coverageNote({ omitted: coverage.block.length ? [] : diffOmittedFiles(files, cfg.maxDiffChars), dropped });
+    const body = composed.body + coverageNote({ omitted: coverage.block.length ? [] : gaps.unseen, dropped });
 
     await span('review.post', {
       'review.verdict': verdict, 'review.comments': comments.length,
@@ -1360,6 +1408,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
     });
     return {
       pr: prNumber, mode: usePlan ? 'plan' : 'code', docKinds: usePlan ? doc.kinds : undefined, verdict, llmVerdict: parsed0.verdict, comments: comments.length, ambiguous,
+      parts: requests.length,
       escalated: !!escalated.escalated, verified: escalated.comments?.length !== verified.comments?.length, humanCall: parsed.humanCall,
       thread: !!priorThread, reReview: force, checked: !!rc.checkName, contract: contractSource,
       planGate: gates ? gates.gates.map((g) => ({ path: g.path, blocked: g.blocked, missing: g.missing.map((m) => m.id) })) : undefined,
@@ -1463,18 +1512,43 @@ export async function handleReviewCommand({ payload, llm, verifyLlm, cfg, appId,
 // Code-review material from ONE clone at head: whole changed-file bodies + the reuse index (identifiers the
 // PR introduces that already exist elsewhere). Budgets prefer review.* over the card path's clone.* so raising
 // review context does not bloat card generation. Reuses the card path's repo-size pre-flight guard.
-async function gatherCodeMaterial({ forge, token, cfg, full, headSha, files, scanAc = false, scanNorm = false }) {
-  const maxRepoKB = cfg.clone?.maxRepoKB ?? Infinity;
-  const enabled = cfg.clone?.enabled !== false && (!Number.isFinite(maxRepoKB) || (await forge.repoSizeKB(token, full)) <= maxRepoKB);
-  if (!enabled) return { checkoutFiles: '', reuseIndex: '', acScan: null, normIds: null };
+// `parts` (review in parts): the changed-file bodies and the reuse index per part — each part's request carries its
+// own files only. One clone serves them all.
+async function gatherCodeMaterial({ forge, token, cfg, full, headSha, files, parts = [files], scanAc = false, scanNorm = false }) {
+  const enabled = await cloneAllowed({ forge, token, cfg, full });
+  if (!enabled) return { checkoutFiles: parts.map(() => ''), reuseIndex: parts.map(() => ''), acScan: null, normIds: null };
   const maxFileBytes = cfg.review?.maxFileBytes ?? cfg.clone?.maxFileBytes ?? 20000;
   const maxTotalBytes = cfg.review?.maxTotalBytes ?? cfg.clone?.maxTotalBytes ?? 300000;
+  const uniq = (part) => [...new Map(part.map((f) => [f.filename, f])).values()]; // a split file's pieces → one body
   return withRepoClone({ forge, token, full, ref: headSha }, (dir) => ({
-    checkoutFiles: readChangedFiles(dir, files, { maxFileBytes, maxTotalBytes }),
-    reuseIndex: cfg.review?.reuseGrep === false ? '' : gatherReuseIndex(dir, files, { maxTotalBytes: cfg.review?.reuseIndexBytes ?? 40000 }),
+    checkoutFiles: parts.map((part) => readChangedFiles(dir, uniq(part), { maxFileBytes, maxTotalBytes })),
+    reuseIndex: parts.map((part) => (cfg.review?.reuseGrep === false ? '' : gatherReuseIndex(dir, uniq(part), { maxTotalBytes: cfg.review?.reuseIndexBytes ?? 40000 }))),
     acScan: scanAc ? scanAcTags(dir) : null, // the whole head checkout, not only the diff
     normIds: scanNorm ? touchedCandidates({ files, readText: (p) => readCheckoutText(dir, p) }) : null,
   }));
+}
+
+async function cloneAllowed({ forge, token, cfg, full }) {
+  const maxRepoKB = cfg.clone?.maxRepoKB ?? Infinity;
+  return cfg.clone?.enabled !== false && (!Number.isFinite(maxRepoKB) || (await forge.repoSizeKB(token, full)) <= maxRepoKB);
+}
+
+// Files the forge sent without a patch although they change lines (GitHub drops a large file's patch) get it from
+// git: a depth-1 fetch of the merge base and the head, `git diff`. Best-effort: a failure leaves them patch-less
+// (the coverage gate then blocks). Forgejo builds every patch from the PR's .diff already.
+async function fillMissingPatches({ forge, token, cfg, full, pr, headSha, files, ignored }) {
+  const missing = (files || []).filter((f) => !f.patch && (f.additions || 0) + (f.deletions || 0) > 0 && !ignored(f.filename));
+  if (!missing.length || typeof forge.compare !== 'function' || !(await cloneAllowed({ forge, token, cfg, full }))) return files;
+  try {
+    const cmp = await forge.compare(token, full, pr.base?.sha, headSha);
+    const base = cmp?.merge_base_commit?.sha;
+    if (!base) return files;
+    const byName = new Map(parseUnifiedDiff(await diffCommits({ token, full, base, head: headSha })).map((f) => [f.filename, f]));
+    return files.map((f) => (!f.patch && byName.get(f.filename)?.patch ? { ...f, patch: byName.get(f.filename).patch } : f));
+  } catch (e) {
+    console.warn(`docs-bot: could not fill missing patches for ${full} — they stay unseen: ${e.message}`);
+    return files;
+  }
 }
 
 function readCheckoutText(dir, path) {
