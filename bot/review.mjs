@@ -140,6 +140,9 @@ export function resolveReviewCfg(cfg, repoName) {
     product: pick('product', null),            // requirements/<product>/ besides requirements/all/ (<prefix>PRODUCT variable)
     // Source repos, per docs repo: <prefix>CONTRACT_REPO / <prefix>COMPONENTS_REPO > instance env (already in cfg) > config.
     contractRepo: r.contractRepo ?? g.contractSource?.repo ?? null,
+    // The repo whose requirements/ a code or plan review reads (<prefix>REQUIREMENTS_REPO > review.requirements.repo):
+    // one instance serving several products, each with requirements in its own docs repo.
+    requirementsRepo: r.requirementsRepo ?? g.requirements?.repo ?? null,
     componentsRepo: (cfg.repos?.[repoName] || {}).planReview?.componentsRepo ?? cfg.planReview?.componentsRepo ?? null,
     botLogin: g.botLogin ?? null,
   };
@@ -561,11 +564,15 @@ export function requirementsAttr(requirements) {
   return requirements.items?.length ? String(requirements.items.length) : 'none';
 }
 
-// I/O. Lists <path>/<product>/ and <path>/all/ of review.requirements.repo via the contents API (404 = no dir),
+// I/O. Lists <path>/<product>/ and <path>/all/ of the requirements repo (rc.requirementsRepo, else review.requirements.repo)
+// via the contents API (404 = no dir),
 // reads each REQ file; `items` are the active ones, `all` every parsed file. Off by default (review.requirements.enabled). THROWS on a GitHub failure — the caller
 // turns that into {error} and reviews without requirements (unlike the contract). `deps` exists for tests.
 export async function loadRequirements({ cfg, rc, appId, appKey, forge = createGithubForge({ appId, appKey }), deps = {} }) {
-  const q = cfg.review?.requirements || {};
+  const q0 = cfg.review?.requirements || {};
+  // A per-repo <prefix>REQUIREMENTS_REPO (rc.requirementsRepo) beats review.requirements.repo; internal callers that
+  // read THIS docs repo pass rc without it, so their explicit repo stands.
+  const q = rc?.requirementsRepo ? { ...q0, repo: rc.requirementsRepo } : q0;
   if (!q.enabled || !q.repo) return null;
   const tokenFor = deps.tokenFor || forge.tokenFor;
   const token = await tokenFor(q.repo);
@@ -1162,7 +1169,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
         const reviewMd = await forge.fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
         requirements = await gatherRequirements({ cfg, rc, forge });
         // AC coverage: the merged plan this PR implements (`Implements plans/<slug>.md …` in the body), its rows for this repo.
-        ac = await span('review.ac', () => gatherAcPlan({ forge, token, cfg, full, pr }));
+        ac = await span('review.ac', () => gatherAcPlan({ forge, token, cfg, rc, full, pr }));
         // Norm slice: the service's spec-binding.yaml at head → the records the diff touches, at the pinned docs SHA.
         const binding = await gatherBinding({ forge, token, cfg, full, headSha });
         const { checkoutFiles, reuseIndex, acScan, normIds } = await gatherCodeMaterial({ forge, token, cfg, full, headSha, files, scanAc: !!ac?.rows, scanNorm: !!binding?.docsSha });
@@ -1394,10 +1401,10 @@ async function gatherNorm({ forge, cfg, binding, touched }) {
 // The plan a code PR implements → its acceptance-criteria rows. The plan is read from the plan repo's default
 // branch (the merged plan). Best-effort like the requirements: a failure → {error}, the review runs without the
 // check; no plan link in the body → null (not every PR has a plan).
-async function gatherAcPlan({ forge, token, cfg, full, pr }) {
+async function gatherAcPlan({ forge, token, cfg, rc, full, pr }) {
   const q = cfg.review?.acCoverage || {};
   if (q.enabled === false) return null;
-  const ref = planRefOf(pr?.body, { fallbackRepo: q.plansRepo || cfg.review?.requirements?.repo || null });
+  const ref = planRefOf(pr?.body, { fallbackRepo: q.plansRepo || rc?.requirementsRepo || cfg.review?.requirements?.repo || null });
   if (!ref) return null;
   if (!sameOrg(ref.repo.split('/')[0], cfg.org)) return { slug: ref.slug, skipped: `plan repo ${ref.repo} is outside the organization` };
   try {

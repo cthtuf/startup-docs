@@ -129,7 +129,8 @@ prompt — the shared review contract from `review.contractSource` (three lenses
 - **Product requirements** (`review.requirements`, **off by default**). With `enabled:true` and
   `review.requirements.repo` set, on every code and plan review the bot reads
   `requirements/all/` and `requirements/<product>/` from that repo (default
-  branch), where `<product>` is the `<prefix>PRODUCT` variable; without it only `all/`. Only files
+  branch), where `<product>` is the `<prefix>PRODUCT` variable; without it only `all/`. A code repo may point at
+  another requirements repo with `<prefix>REQUIREMENTS_REPO` (one instance, several products' docs repos). Only files
   with `status: active` go into the prompt, the product ones first, then `all/`, within `maxBytes` (24000; the rest — a
   `[truncated: N requirements omitted]` line). The `PRODUCT REQUIREMENTS` section comes right after the `REVIEW.md` overlay;
   no requirements — "(none for this repo)". A load failure does not fail the review (unlike the contract): the review runs
@@ -555,6 +556,7 @@ so it cannot turn its own review off.
 | `DOCS_BOT_REVIEW_SYNC_APPROVE` | `true`/`false` | `true` | with `…REVIEW_SYNC=false`: approve `sync/upstream-*` PRs without the LLM (`false` — skip) |
 | `DOCS_BOT_REVIEW_BASE_MERGE_APPROVE` | `true`/`false` | `true` | approve without the LLM a push that only merged the base into the approved head (`false` — a full review) |
 | `DOCS_BOT_PRODUCT` | product slug | — | with `review.requirements.enabled`: besides `requirements/all/` read the `requirements/<product>/` requirements |
+| `DOCS_BOT_REQUIREMENTS_REPO` | `owner/name` | `review.requirements.repo` | the repo whose `requirements/` code and plan reviews read (with `review.requirements.enabled`); also the fallback plans repo of the acceptance-criteria check |
 | `DOCS_BOT_CONTRACT_REPO` | `owner/name` | `BOT_CONTRACT_REPO`, else `review.contractSource.repo` | the repo the code-review contract is read from (path and ref stay `review.contractSource.path`/`ref`) |
 | `DOCS_BOT_COMPONENTS_REPO` | `owner/name` | `BOT_COMPONENTS_REPO`, else `planReview.componentsRepo` | the repo `components.md` is read from for plan review (path stays `planReview.componentsPath`) |
 | `DOCS_BOT_CARD` | `true`/`false` | `true` | card block sync (`doc-bot/card` PR) |
@@ -566,6 +568,10 @@ Separate from these settings is the **`DOCS_BOT_HOME=true`** variable in the rep
 
 - Booleans accept `true/false/on/off/1/0/yes/no`. An unparsable value is ignored with a warning, the decision
   is taken from the next layer.
+- `…REQUIREMENTS_REPO` lets one bot instance serve several products whose requirements live in different docs repos:
+  set it (with `…PRODUCT`) on each code repo, or once on the organization. Order: **repo variable → organization
+  variable → `review.requirements.repo`**; a value that is not `owner/name` is ignored with a warning. Reviews of a docs
+  repo itself (plans, requirements, spec) always read that repo's own `requirements/` and ignore it.
 - `…CONTRACT_REPO` / `…COMPONENTS_REPO` let one bot instance serve several docs repos, each with its own contract and
   component map. For them the order is **repo variable → organization variable → instance env (`BOT_CONTRACT_REPO` /
   `BOT_COMPONENTS_REPO`) → `config.json`**; a value that is not `owner/name` is ignored with a warning. The bot reads
@@ -712,7 +718,7 @@ requirements sources, digest products) the fork puts into one file of its own.
    | `brand.*` | bot signature, tag in titles, the `llm-unavailable` marker, User-Agent, ecosystem name, `docsRepo`, `skillsPlugin`, package and fork examples in prompts | neutral values |
    | `review.command` | the re-review command in a PR comment | `/docs-review` |
    | `review.contractSource` | `{repo, path, ref}` of the code-review contract | code review is skipped |
-   | `review.requirements.repo` | the repo with `requirements/` | the requirements section is skipped |
+   | `review.requirements.repo` | the repo with `requirements/` (per code repo: `<prefix>REQUIREMENTS_REPO`) | the requirements section is skipped |
    | `review.acCoverage.plansRepo` | the plans repo when a code PR body names the plan without a URL | `review.requirements.repo`; neither → no AC check |
    | `planReview.coreDocs` / `componentsRepo` | the core ecosystem docs and the component map for plan review | `ecosystem/README.md` / no map |
    | `digest.planRepo` / `digest.products` | the plans repo and the digest products | no plans / everything is the `fallback` |

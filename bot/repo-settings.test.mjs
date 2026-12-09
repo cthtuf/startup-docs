@@ -82,6 +82,19 @@ ok(['', 'acme', 'acme/', '/kit', 'acme/kit/x', 'https://host/acme/kit', 'acme/ki
   const f = resolveSettingsFile(JSON.stringify({ repos: { docs: { DOCS_BOT_CONTRACT_REPO: 'beta/kit', DOCS_BOT_COMPONENTS_REPO: 'beta/kit' } } }), {}, 'docs');
   ok(f.meta.review.contractRepo === 'beta/kit' && f.meta.planReview.componentsRepo === 'beta/kit', 'resolveSettingsFile (Forgejo): the same names in bot/settings.json');
 }
+// --- REQUIREMENTS_REPO: the requirements repo of a code repo (one instance, several products' docs repos) ---
+{
+  const r = resolveRepoMeta({ repoVars: { X_REQUIREMENTS_REPO: 'acme/alpha-docs' }, orgVars: { X_REQUIREMENTS_REPO: 'acme/docs' }, prefix: 'X_' });
+  ok(r.meta.review.requirementsRepo === 'acme/alpha-docs' && r.sources['review.requirementsRepo'] === 'repo', 'resolveRepoMeta: X_REQUIREMENTS_REPO → review.requirementsRepo, repo beats org');
+  const bad = resolveRepoMeta({ repoVars: { X_REQUIREMENTS_REPO: 'https://host/acme/docs' }, orgVars: { X_REQUIREMENTS_REPO: 'acme/docs' }, prefix: 'X_' });
+  ok(bad.meta.review.requirementsRepo === 'acme/docs' && bad.warnings.length === 1, 'resolveRepoMeta: invalid X_REQUIREMENTS_REPO ignored with a warning → org value');
+  const f = resolveSettingsFile(JSON.stringify({ vars: { DOCS_BOT_REQUIREMENTS_REPO: 'acme/alpha-docs' } }), {}, 'svc');
+  ok(f.meta.review.requirementsRepo === 'acme/alpha-docs', 'resolveSettingsFile (Forgejo): REQUIREMENTS_REPO at the organization layer');
+  const cfg = { review: { requirements: { enabled: true, repo: 'acme/docs' } } };
+  ok(resolveReviewCfg({ ...cfg, repos: { svc: r.meta } }, 'svc').requirementsRepo === 'acme/alpha-docs', 'resolveReviewCfg: per-repo REQUIREMENTS_REPO beats review.requirements.repo');
+  ok(resolveReviewCfg({ ...cfg, repos: { svc: {} } }, 'svc').requirementsRepo === 'acme/docs', 'resolveReviewCfg: no variable → review.requirements.repo');
+  ok(resolveReviewCfg({ review: {} }, 'svc').requirementsRepo === null, 'resolveReviewCfg: neither → null');
+}
 // Precedence: per-repo variable > instance env (BOT_CONTRACT_REPO / BOT_COMPONENTS_REPO) > config.json.
 {
   const { applyInstanceEnv } = await import('./config.mjs');
