@@ -18,6 +18,7 @@ import {
   handleReviewCommand, LLM_UNAVAILABLE_MARKER, llmUnavailableBody, llmUnavailableNoted, llmFailureIsFinal,
   fitReviewPrompt, promptBytes, diffOmittedFiles, coverageNote, promptTooLargeBody, PROMPT_TOO_LARGE_MARKER,
   parseRequirementFile, selectActiveRequirements, renderRequirementsSection, requirementsAttr, loadRequirements,
+  coverageGaps, coverageFindings, mergeFindings, requirementsOmitted,
   planGateFindings, planGateSection, acFindings, acSection, applyDeterministic,
   specRecordsOf, specBasisCheck, specBasisSection, namedTexts,
 } from './review.mjs';
@@ -1004,6 +1005,27 @@ const cleanMerge = (over = {}) => ({
   globalThis.fetch = async () => reply(500, { message: 'boom' });
   ok(await loadRequirements({ cfg: qcfg, rc: {}, deps: { tokenFor } }).then(() => false, () => true), 'loadRequirements: GitHub 5xx → throws (the review turns it into review.requirements=error)');
   globalThis.fetch = realFetch;
+}
+
+// --- Coverage: fail closed when the bot did not see the whole PR ---
+{
+  const f = (filename, patch, additions = 1, deletions = 0) => ({ filename, status: 'modified', additions, deletions, patch });
+  const files = [f('src/a.ts', 'x'.repeat(50)), f('src/b.ts', 'y'.repeat(5000)), f('src/huge.ts', undefined, 900, 10), f('package-lock.json', undefined, 4000, 3000), f('img/logo.png', undefined, 0, 0), f('src/moved.ts', undefined, 0, 0)];
+  const g = coverageGaps(files, { maxChars: 200 });
+  ok(g.unseen.join(',') === 'src/b.ts,src/huge.ts', 'coverageGaps: cut patch + no patch with changes are unseen; lockfile, binary and a pure rename are not');
+  ok(coverageGaps(files, { maxChars: Infinity }).unseen.join(',') === 'src/huge.ts', 'coverageGaps: no cut → only the patch-less changed file');
+  ok(coverageGaps(files, { maxChars: Infinity, ignore: ['src/huge.ts'] }).unseen.length === 0, 'coverageGaps: review.coverage.ignore excludes a path');
+  const blocked = coverageFindings(g);
+  ok(blocked.block.length === 1 && blocked.block[0].includes('src/huge.ts') && !blocked.notes.length, 'coverageFindings: unseen files → one blocking line (fail closed by default)');
+  ok(!coverageFindings(g, { failClosed: false }).block.length, 'coverageFindings: failClosed=false → no block');
+  ok(!coverageFindings({ unseen: [] }).block.length, 'coverageFindings: full coverage → nothing');
+  const n = coverageFindings({ unseen: [] }, { requirementsOmitted: 3 });
+  ok(!n.block.length && n.notes.length === 1, 'coverageFindings: omitted requirements → a note, not a block');
+  const approve = { verdict: 'approve', summary: 'ok\n\nVerdict: approve', comments: [] };
+  const out = applyDeterministic(approve, mergeFindings({ block: [], notes: [] }, blocked));
+  ok(out.verdict === 'request_changes' && out.deterministic, 'coverage block turns an approve into request_changes');
+  const reqs = { items: Array.from({ length: 5 }, (_, i) => ({ id: `REQ-${i}`, title: 't', body: 'b'.repeat(100) })), source: 's', maxBytes: 300 };
+  ok(requirementsOmitted(reqs) === 3 && requirementsOmitted(null) === 0 && requirementsOmitted({ error: 'x' }) === 0, 'requirementsOmitted: counts the cut of renderRequirementsSection');
 }
 
 // --- Prompt budget: reuse-index hard cap, fit, coverage note (infra#205: 1.2 MB single-line JSON hit → 413) ---

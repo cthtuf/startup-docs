@@ -558,6 +558,13 @@ export function renderRequirementsSection(requirements) {
 }
 
 // Span attribute review.requirements: undefined (off) | error | none | <count>. Pure.
+// How many active requirements did not fit review.requirements.maxBytes (renderRequirementsSection's cut). Pure.
+export function requirementsOmitted(requirements) {
+  if (!requirements || requirements.error || !requirements.items?.length) return 0;
+  const m = /\[truncated: (\d+) requirements omitted\]/.exec(renderRequirementsSection(requirements));
+  return m ? Number(m[1]) : 0;
+}
+
 export function requirementsAttr(requirements) {
   if (!requirements) return undefined;
   if (requirements.error) return 'error';
@@ -1094,6 +1101,50 @@ export function coverageNote({ omitted = [], dropped = [], max = 20 }) {
   return parts.length ? `\n\n${parts.join('\n\n')}` : '';
 }
 
+// --- Coverage: fail closed when the bot did not see the whole PR ---
+// A file the reviewer did not see: its patch was cut by maxDiffChars, or the forge sent no patch for a file that does
+// change lines (GitHub drops the patch of a large file). Generated / binary files the review cannot read anyway are
+// excluded by DEFAULT_COVERAGE_IGNORE + review.coverage.ignore (CODEOWNERS-style globs). Pure.
+export const DEFAULT_COVERAGE_IGNORE = [
+  'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'poetry.lock', 'uv.lock',
+  'Pipfile.lock', 'Cargo.lock', 'go.sum', 'composer.lock', 'Gemfile.lock', '*.snap', '*.min.js', '*.map',
+  '*.png', '*.jpg', '*.jpeg', '*.gif', '*.webp', '*.ico', '*.svgz', '*.pdf', '*.zip', '*.gz', '*.tgz', '*.tar',
+  '*.woff', '*.woff2', '*.ttf', '*.otf', '*.eot', '*.mp3', '*.mp4', '*.webm', '*.docx', '*.xlsx', '*.pptx', '*.bin',
+];
+// `ignore` ADDS to DEFAULT_COVERAGE_IGNORE (a repo lists its own generated paths without restating the lockfiles).
+export function coverageGaps(files, { maxChars, ignore = [] } = {}) {
+  const res = [...DEFAULT_COVERAGE_IGNORE, ...(ignore || [])].map(codeownersGlobToRe);
+  const ignored = (f) => res.some((re) => re.test(f));
+  const cut = new Set(diffOmittedFiles(files, maxChars));
+  const unseen = [];
+  for (const f of files || []) {
+    if (ignored(f.filename)) continue;
+    const changes = (f.additions || 0) + (f.deletions || 0);
+    if (!changes) continue; // a pure rename / mode change: no lines to see
+    if (cut.has(f.filename) || !f.patch) unseen.push(f.filename);
+  }
+  return { unseen };
+}
+
+// Coverage → people-facing lines. failClosed (default): an unseen file blocks (request_changes) — the bot never
+// approves what it did not read; off → the note only (coverageNote). Truncated requirements are a note for now. Pure.
+export function coverageFindings(gaps, { failClosed = true, requirementsOmitted = 0, max = 20 } = {}) {
+  const block = [];
+  const notes = [];
+  const unseen = gaps?.unseen || [];
+  if (unseen.length && failClosed) {
+    const list = unseen.slice(0, max).map((f) => `\`${f}\``).join(', ') + (unseen.length > max ? ` … (+${unseen.length - max})` : '');
+    block.push(t('review.coverageBlock', { count: unseen.length, list }));
+  }
+  if (requirementsOmitted > 0) notes.push(t('review.requirementsOmitted', { count: requirementsOmitted }));
+  return { block, notes };
+}
+
+// Several deterministic sources → one {block, notes} for applyDeterministic. Pure.
+export function mergeFindings(...sets) {
+  return { block: sets.flatMap((x) => x?.block || []), notes: sets.flatMap((x) => x?.notes || []) };
+}
+
 export const PROMPT_TOO_LARGE_MARKER = `<!-- ${brand().marker}:prompt-too-large -->`;
 export function promptTooLargeBody({ bytes, maxBytes, headSha, command = configuredCommand() }) {
   return `${PROMPT_TOO_LARGE_MARKER}\n${headMarker(headSha)}\n` +
@@ -1232,14 +1283,21 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
       return out;
     });
     // The deterministic checks have the last word: the skeptics above cannot refute them.
-    const parsed = applyDeterministic(judged, usePlan ? planGateFindings(gates?.gates, gates?.source) : acFindings(ac));
+    const cov = cfg.review?.coverage || {};
+    const gaps = coverageGaps(files, { maxChars: cfg.maxDiffChars, ignore: cov.ignore || [] });
+    const coverage = coverageFindings(gaps, { failClosed: cov.failClosed !== false, requirementsOmitted: requirementsOmitted(requirements) });
+    const parsed = applyDeterministic(judged, mergeFindings(usePlan ? planGateFindings(gates?.gates, gates?.source) : acFindings(ac), coverage));
 
     const { verdict, event, comments, conclusion, ambiguous } = mapVerdictToGithub(parsed, rc);
     const composed = await composeBody({ forge, token, full, baseRef, rc, files, verdict, parsed });
     const { mention } = composed;
-    const body = composed.body + coverageNote({ omitted: diffOmittedFiles(files, cfg.maxDiffChars), dropped });
+    // The block line already lists the unseen files; the note keeps the list only when the gate is off.
+    const body = composed.body + coverageNote({ omitted: coverage.block.length ? [] : diffOmittedFiles(files, cfg.maxDiffChars), dropped });
 
-    await span('review.post', { 'review.verdict': verdict, 'review.comments': comments.length }, async () => {
+    await span('review.post', {
+      'review.verdict': verdict, 'review.comments': comments.length,
+      'review.unseen_files': gaps.unseen.length, 'review.requirements_omitted': requirementsOmitted(requirements),
+    }, async () => {
       await forge.createReview(token, full, prNumber, { event, body, comments, commitId: headSha });
       if (mention.length) await forge.requestReviewers(token, full, prNumber, mention);
       if (rc.checkName) {
@@ -1256,6 +1314,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
       planGate: gates ? gates.gates.map((g) => ({ path: g.path, blocked: g.blocked, missing: g.missing.map((m) => m.id) })) : undefined,
       ac: ac ? { slug: ac.slug, missing: ac.missing?.map((m) => m.ac), unknown: ac.unknown?.map((u) => u.ref), skipped: ac.skipped, error: ac.error } : undefined,
       norm: norm ? { records: norm.items?.map((r) => `${r.domain}/${r.id}`), omitted: norm.omitted, error: norm.error } : undefined,
+      coverage: { unseen: gaps.unseen, blocked: coverage.block.length > 0, requirementsOmitted: requirementsOmitted(requirements) },
     };
   } finally {
     // Release on success AND on a transient throw so a redelivery re-claims; a crash (no release) heals via staleMs.
