@@ -633,8 +633,15 @@ the span where it happened. Every `console.*` line goes to Loki with the `trace_
   (bytes of the JSON body, default 600000; above it the reuse index and then the file bodies are dropped, and if even the diff
   does not fit — a "needs a human" comment without an LLM call), reuse-index lines are cut at 300 characters. If `413` still
   shows up, the budget has drifted from the ingress limit (LiteLLM's `proxy-body-size`): consider adding `413` to the rule.
-- If the diff is cut by `maxDiffChars` or something was dropped from the context to fit the limit, the review body gets a note
-  listing the files not reviewed — a human looks at that part.
+- **Coverage fails closed** (`review.coverage`). A changed file the bot did not see — its patch cut by `maxDiffChars`, or no
+  patch from the forge for a file that changes lines (GitHub drops the patch of a large file) — turns the verdict into
+  `request_changes` with the list of those files: the bot never approves what it has not read. Lockfiles, binaries,
+  snapshots and minified bundles are excluded by a built-in list; `review.coverage.ignore` (CODEOWNERS-style globs) adds a
+  repo's own generated paths; a pure rename does not count. `review.coverage.failClosed: false` keeps only the note.
+  Requirements cut by `review.requirements.maxBytes` are a note, not a block. Span attributes `review.unseen_files`,
+  `review.requirements_omitted`.
+- If something was dropped from the context to fit the limit (the reuse index, whole file bodies), the review body gets a
+  note — the review ran on the diff.
 - The review command gets 👀 as soon as it is accepted and always gets an answer: an "LLM unavailable" note for the same head
   does not silence a repeated command.
 - The rule relies on the `LLM -> <code>` text: both the `LlmError` message and the

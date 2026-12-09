@@ -58,6 +58,7 @@
     "requestTimeoutMs": 570000,
     "contractSource": null,
     "requirements": { "enabled": false, "repo": null, "path": "requirements", "maxBytes": 24000 },
+    "coverage": { "failClosed": true, "ignore": [] },
     "planGate": true,
     "acCoverage": { "enabled": true, "plansRepo": null },
     "norm": { "enabled": true, "bindingFile": "spec-binding.yaml", "maxBytes": 16000 }
