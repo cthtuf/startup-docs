@@ -638,6 +638,15 @@ the span where it happened. Every `console.*` line goes to Loki with the `trace_
   (bytes of the JSON body, default 600000; above it the reuse index and then the file bodies are dropped, and if even the diff
   does not fit — a "needs a human" comment without an LLM call), reuse-index lines are cut at 300 characters. If `413` still
   shows up, the budget has drifted from the ingress limit (LiteLLM's `proxy-body-size`): consider adding `413` to the rule.
+- **Reviewer tools** (`review.tools`, `tools.mjs`; code review). The reviewer may call functions before it answers:
+  `get_requirement(id)` and `search_requirements(query)` over every active requirement of the product (not only those
+  in the prompt), `read_file(path, lines)`, `grep(text, path)` and `list_dir(path)` over a clone of the PR head (no
+  escape from it). The prompt carries the requirements that fit `review.requirements.maxBytes` in full and an INDEX
+  (`id — title`) of the rest, so none is out of reach. A bounded loop: at most `maxRounds` (6) tool rounds and
+  `maxTotalBytes` (120000, never past `maxPromptBytes`) of results, each cut at `maxResultBytes` (16000); then the
+  answer is asked for in JSON mode. The skeptic (verify) gets what the reviewer fetched, so a finding grounded on a
+  fetched requirement is judged on the same text. Needs an OpenAI-compatible `tools` API behind the LLM gateway; a
+  client without it, or `enabled: false`, → one plain call as before. Span attribute `review.tool_calls`.
 - **Review in parts** (`review.parts`, `chunks.mjs`). A code PR whose diff is over `maxDiffChars` is split into parts
   of at most that size — files in path order, a file over the limit on hunk boundaries — up to `review.parts.max` (6)
   parts. Each part is a request of its own (the same rules, requirements and norm; the bodies of its own changed files;
@@ -652,7 +661,8 @@ the span where it happened. Every `console.*` line goes to Loki with the `trace_
   unseen means beyond `review.parts.max` parts or without a patch even from git. Lockfiles, binaries,
   snapshots and minified bundles are excluded by a built-in list; `review.coverage.ignore` (CODEOWNERS-style globs) adds a
   repo's own generated paths; a pure rename does not count. `review.coverage.failClosed: false` keeps only the note.
-  Requirements cut by `review.requirements.maxBytes` are a note, not a block. Span attributes `review.unseen_files`,
+  Requirements cut by `review.requirements.maxBytes` are a note, not a block (with reviewer tools none is cut off:
+  they are in the index). Span attributes `review.unseen_files`,
   `review.requirements_omitted`.
 - If something was dropped from the context to fit the limit (the reuse index, whole file bodies), the review body gets a
   note — the review ran on the diff.

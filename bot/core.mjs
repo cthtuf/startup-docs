@@ -218,11 +218,15 @@ export const CARD_GUARD_NOTE = t('card.guardNote');
 // `data: {json}\n\n` frames — so the default undici headersTimeout (300 s) physically cannot fire, and a slow
 // reasoning model no longer looks like "no headers for 5 minutes". We take only delta.content
 // (delta.reasoning_content, e.g. from DeepSeek, is ignored — the reasoning must not end up in the JSON answer).
-async function readSseContent(body) {
+// The whole streamed assistant message: content, tool_calls (assembled from their deltas by index) and
+// reasoning_content (kept only to hand back within a tool loop — some reasoning backends require it there).
+async function readSseMessage(body) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = '';
   let content = '';
+  let reasoning = '';
+  const calls = [];
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -237,12 +241,19 @@ async function readSseContent(body) {
       try {
         const delta = JSON.parse(data).choices?.[0]?.delta;
         if (delta?.content) content += delta.content;
+        if (delta?.reasoning_content) reasoning += delta.reasoning_content;
+        for (const tc of delta?.tool_calls || []) {
+          const c = (calls[tc.index ?? calls.length] ??= { id: '', type: 'function', function: { name: '', arguments: '' } });
+          if (tc.id) c.id = tc.id;
+          if (tc.function?.name) c.function.name += tc.function.name;
+          if (tc.function?.arguments) c.function.arguments += tc.function.arguments;
+        }
       } catch {
         /* keepalive / non-JSON line — ignored */
       }
     }
   }
-  return content || '{}';
+  return { content, tool_calls: calls.filter(Boolean), reasoning_content: reasoning || undefined };
 }
 
 // An LLM failure with a class: terminal — a retry will not help (401/402/403: key, balance, model access), otherwise
@@ -306,15 +317,18 @@ async function httpError(r) {
 // stays ordered: litellm-timeout ≤ client-timeout ≤ execution_timeout ≤ queue-visibility.
 // Any failure is an LlmError (see above): the caller decides whether to retry or to say in the PR that the LLM is unavailable.
 export function makeLlm({ base, key, model, temperature = 0.1, extraBody, stream = false, timeoutMs = 570000 }) {
-  return (system, userMsg) => span('llm.chat', { 'gen_ai.request.model': model, 'llm.stream': stream, 'llm.prompt_chars': system.length + userMsg.length }, async (s) => {
+  // (messages, {tools, json}) → the assistant message {content, tool_calls, reasoning_content}. `json` (default true)
+  // asks for a JSON object; a tool round sends `tools` and no response_format (not every backend combines them).
+  const request = (messages, { tools = null, json = true } = {}) => span('llm.chat', {
+    'gen_ai.request.model': model, 'llm.stream': stream, 'llm.tools': tools ? tools.length : undefined,
+    'llm.prompt_chars': messages.reduce((n, m) => n + String(m.content || '').length, 0),
+  }, async (s) => {
     const payload = {
       ...(extraBody || {}),
       model,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: userMsg },
-      ],
+      ...(json ? { response_format: { type: 'json_object' } } : {}),
+      ...(tools ? { tools } : {}),
+      messages,
     };
     if (temperature !== null && temperature !== undefined) payload.temperature = temperature;
     if (stream) payload.stream = true;
@@ -328,15 +342,16 @@ export function makeLlm({ base, key, model, temperature = 0.1, extraBody, stream
         signal: ac.signal,
       });
       if (!r.ok) throw await httpError(r);
-      let content;
-      if (stream) content = await readSseContent(r.body);
+      let msg;
+      if (stream) msg = await readSseMessage(r.body);
       else {
         const j = await r.json();
-        content = j.choices?.[0]?.message?.content ?? '{}';
+        const m = j.choices?.[0]?.message || {};
+        msg = { content: m.content ?? '', tool_calls: m.tool_calls || [], reasoning_content: m.reasoning_content || undefined };
         s.setAttributes({ 'gen_ai.usage.input_tokens': j.usage?.prompt_tokens, 'gen_ai.usage.output_tokens': j.usage?.completion_tokens });
       }
-      s.setAttributes({ 'llm.response_chars': String(content ?? '').length });
-      return content;
+      s.setAttributes({ 'llm.response_chars': String(msg.content ?? '').length, 'llm.tool_calls': msg.tool_calls?.length || undefined });
+      return msg;
     } catch (e) {
       const err = transportError(e, timeoutMs);
       s.setAttributes({ 'llm.error_status': err.status ?? undefined, 'llm.error_terminal': err.terminal });
@@ -345,6 +360,9 @@ export function makeLlm({ base, key, model, temperature = 0.1, extraBody, stream
       clearTimeout(timer);
     }
   });
+  const llm = async (system, userMsg) => (await request([{ role: 'system', content: system }, { role: 'user', content: userMsg }])).content || '{}';
+  llm.chat = request;
+  return llm;
 }
 
 // Returns { card, flags }.

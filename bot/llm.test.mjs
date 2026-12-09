@@ -114,5 +114,36 @@ await withFetch(
   },
 );
 
+// 6) llm.chat: streamed tool_calls are assembled from their deltas (by index), reasoning kept; tools sent, no JSON mode.
+{
+  const frame = (d) => `data: ${JSON.stringify({ choices: [{ delta: d }] })}\n\n`;
+  let sent = null;
+  await withFetch(
+    async (_u, init) => {
+      sent = JSON.parse(init.body);
+      return { ok: true, body: streamOf(everyN(
+        frame({ reasoning_content: 'hm' }) +
+        frame({ tool_calls: [{ index: 0, id: 'c1', function: { name: 'get_req', arguments: '{"id":' } }] }) +
+        frame({ tool_calls: [{ index: 1, id: 'c2', function: { name: 'grep', arguments: '{"text":"x"}' } }] }) +
+        frame({ tool_calls: [{ index: 0, function: { name: 'uirement', arguments: '"REQ-1"}' } }] }) + 'data: [DONE]\n\n', 7)) };
+    },
+    async () => {
+      const llm = makeLlm({ base: 'http://x/v1', key: 'k', model: 'm', stream: true });
+      const msg = await llm.chat([{ role: 'user', content: 'u' }], { tools: [{ type: 'function', function: { name: 'get_requirement' } }], json: false });
+      ok(msg.tool_calls.length === 2 && msg.tool_calls[0].function.name === 'get_requirement' && msg.tool_calls[0].function.arguments === '{"id":"REQ-1"}' && msg.tool_calls[1].id === 'c2',
+        'chat: streamed tool_calls assembled by index across frames');
+      ok(msg.reasoning_content === 'hm' && msg.content === '', 'chat: reasoning kept apart from the content');
+      ok(Array.isArray(sent.tools) && !sent.response_format, 'chat: tools sent, no response_format in a tool round');
+    },
+  );
+  await withFetch(
+    async (_u, init) => { sent = JSON.parse(init.body); return { ok: true, json: async () => ({ choices: [{ message: { content: '{"a":1}' } }] }) }; },
+    async () => {
+      const msg = await makeLlm({ base: 'http://x/v1', key: 'k', model: 'm' }).chat([{ role: 'user', content: 'u' }]);
+      ok(msg.content === '{"a":1}' && sent.response_format?.type === 'json_object' && !sent.tools, 'chat: non-stream, JSON mode by default');
+    },
+  );
+}
+
 console.log(failures ? `\nFAIL — ${failures} assertion(s)` : '\nPASS — makeLlm streaming + timeout');
 process.exit(failures ? 1 : 0);

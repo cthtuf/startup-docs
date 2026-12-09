@@ -80,6 +80,18 @@ export async function diffCommits({ token, full, base, head, forge = GITHUB }) {
   }
 }
 
+// A clone that outlives one function: the reviewer's tools read it during the LLM calls. The caller MUST close().
+export async function openRepoClone({ token, full, ref, forge = GITHUB }) {
+  const dir = await mkdtemp(join(tmpdir(), 'docbot-'));
+  try {
+    await span('git.clone', { 'github.repo': full, 'git.ref': ref }, () => cloneRepoAtRef({ token, full, ref, dir, forge }));
+  } catch (e) {
+    await rm(dir, { recursive: true, force: true });
+    throw e;
+  }
+  return { dir, close: () => rm(dir, { recursive: true, force: true }) };
+}
+
 // Clone into a fresh temp dir, run `fn(dir)`, and ALWAYS clean up (even on throw). Returns fn's result.
 // This is the wrapper the sync flow uses so the working copy lives only for the duration of one run.
 export async function withRepoClone({ token, full, ref, forge = GITHUB }, fn) {

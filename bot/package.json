@@ -25,6 +25,7 @@
     "test:ac": "node ac.test.mjs",
     "test:norm": "node norm.test.mjs",
     "test:chunks": "node chunks.test.mjs",
+    "test:tools": "node tools.test.mjs",
     "test:req-frontmatter": "node req-frontmatter.test.mjs",
     "redeliver": "node redeliver.mjs"
   }

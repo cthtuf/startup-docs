@@ -815,11 +815,12 @@ const cleanMerge = (over = {}) => ({
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
   const contract = Buffer.from('rules\n## Output\n{"verdict": "approve"}').toString('base64');
   const APPROVE_JSON = JSON.stringify({ verdict: 'approve', summary: 'OK.\n\nVerdict: no changes required.', comments: [] });
-  const run = async ({ fx = cleanMerge(), reviews = [approvedAt('a1')], comments = [], repo = {}, llm: llmImpl, command = false, lastAttempt = false, requirements, noContract = false, prFiles = null, top = {}, reviewCfg = {} } = {}) => {
+  const run = async ({ fx = cleanMerge(), reviews = [approvedAt('a1')], comments = [], repo = {}, llm: llmImpl, chat = null, command = false, lastAttempt = false, requirements, noContract = false, prFiles = null, top = {}, reviewCfg = {} } = {}) => {
     const posted = [];
     const prompts = [];
     let llmCalls = 0;
     const llm = async (system, user) => { llmCalls += 1; prompts.push(user); return llmImpl ? llmImpl(user) : APPROVE_JSON; };
+    if (chat) llm.chat = async (messages, opts) => { llmCalls += 1; prompts.push(messages.map((m) => m.content).join('\n')); return chat(messages, opts); };
     globalThis.fetch = async (url, init = {}) => {
       const u = String(url);
       const m = init.method || 'GET';
@@ -916,6 +917,18 @@ const cleanMerge = (over = {}) => ({
     'e2e parts: over review.parts.max → the rest is unseen → fail closed');
   const off = await run({ ...bigPr, command: true, reviewCfg: { coverage: { failClosed: false }, parts: { max: 1 } } });
   ok(review(off)?.event === 'APPROVE', 'e2e parts: coverage.failClosed=false → the note only');
+
+  // Reviewer tools: the code reviewer calls a tool; the skeptic (verify) sees what it fetched.
+  const toolTurns = [
+    { tool_calls: [{ id: 't1', type: 'function', function: { name: 'search_requirements', arguments: '{"query":"anything"}' } }] },
+    { content: JSON.stringify({ verdict: 'request_changes', summary: 'Bug.\n\nVerdict: changes required.', comments: [{ path: 'src/x.js', line: 1, body: 'bug', severity: 'major', confidence: 95 }] }) },
+  ];
+  const tl = await run({ reviews: [], fx: { commits: {}, compares: {} }, command: true, chat: async () => toolTurns.shift(), llm: (u) => (u.includes('FINDINGS TO VERIFY') ? JSON.stringify({ keep: [0], drop: [] }) : APPROVE_JSON) });
+  ok(!tl.threw && tl.out.result.toolCalls === 1 && review(tl)?.event === 'REQUEST_CHANGES', 'e2e tools: a tool round, then the verdict');
+  ok(tl.prompts.some((p) => p.includes('--- TOOLS ---')) && tl.prompts.some((p) => p.includes('FINDINGS TO VERIFY') && p.includes('MATERIAL THE REVIEWER FETCHED WITH TOOLS')),
+    'e2e tools: the prompt offers the tools; verify gets the fetched material');
+  const nt = await run({ reviews: [], fx: { commits: {}, compares: {} }, command: true, reviewCfg: { tools: { enabled: false } }, chat: async () => { throw new Error('chat must not be called'); } });
+  ok(!nt.threw && review(nt)?.event === 'APPROVE' && nt.prompts.every((p) => !p.includes('--- TOOLS ---')), 'e2e tools: review.tools.enabled=false → one plain call');
 
   // LLM unavailable. A fresh PR (no approval yet) → the full review runs and hits the LLM error.
   const fresh = { reviews: [], fx: { commits: {}, compares: {} } };

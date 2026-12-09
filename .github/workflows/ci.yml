@@ -68,6 +68,9 @@ jobs:
       - name: Bot review in parts
         if: ${{ !cancelled() }}
         run: node bot/chunks.test.mjs
+      - name: Bot reviewer tools
+        if: ${{ !cancelled() }}
+        run: node bot/tools.test.mjs
       - name: Bot requirement front matter (+ spec-check parser parity)
         if: ${{ !cancelled() }}
         run: node bot/req-frontmatter.test.mjs
