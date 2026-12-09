@@ -15,7 +15,7 @@ import yaml
 
 from .labels import BINDING_FILE
 from .model import Finding
-from .surfaces import parse_map
+from .surfaces import PLATFORM, parse_map
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -39,6 +39,12 @@ class Binding:
     def path(self) -> Path:
         return self.root / BINDING_FILE
 
+    @property
+    def platform(self) -> bool:
+        """A platform binding: a service shared by every product (forked into each) binds platform surfaces only —
+        no docs pin, no product, no domain (spec/README.md § Service binding)."""
+        return self.product == PLATFORM and not self.docs_repo
+
 
 def _strings(value: Any) -> tuple[str, ...] | None:
     if isinstance(value, str):
@@ -61,21 +67,27 @@ def load_binding(root: Path, name: str | None = None) -> tuple[Binding | None, l
     if not isinstance(data, dict):
         return None, [Finding(where, None, "must be a mapping")]
     findings = [Finding(where, None, f"unknown key '{k}'") for k in data if k not in TOP_KEYS]
+    # No docs, no product, no domains → a platform binding: the service is shared by every product (each forks it),
+    # so it names no product and pins no docs; it binds platform surfaces only (spec/all/surfaces.yaml).
+    platform = "docs" not in data and "product" not in data and "domains" not in data
     docs = data.get("docs") if isinstance(data.get("docs"), dict) else {}
     repo, sha = str(docs.get("repo") or ""), str(docs.get("sha") or "")
-    if not REPO_RE.match(repo):
-        findings.append(Finding(where, "docs.repo", "must be <owner>/<repo> of the docs repository"))
-    if not SHA_RE.match(sha):
-        findings.append(Finding(where, "docs.sha", "must be the full 40-character commit SHA of the docs revision"))
-    product = str(data.get("product") or "")
-    if not SLUG_RE.match(product):
-        findings.append(Finding(where, "product", "must be the product slug of spec/<product>/"))
+    product = PLATFORM if platform else str(data.get("product") or "")
+    if not platform:
+        if not REPO_RE.match(repo):
+            findings.append(Finding(where, "docs.repo", "must be <owner>/<repo> of the docs repository"))
+        if not SHA_RE.match(sha):
+            findings.append(Finding(where, "docs.sha", "must be the full 40-character commit SHA of the docs revision"))
+        if not SLUG_RE.match(product) or product == PLATFORM:
+            findings.append(Finding(where, "product", "must be the product slug of spec/<product>/ (a platform binding has no product, docs or domains)"))
     paths = data.get("paths") if isinstance(data.get("paths"), dict) else {}
     code, tests = _strings(paths.get("code")), _strings(paths.get("tests"))
     if code is None or tests is None:
         findings.append(Finding(where, "paths", "needs code: and tests: (a path or a list of paths)"))
     surface_map, surface_findings = parse_map(data.get("surfaces"), where)
     findings += surface_findings
+    if platform and not surface_map:
+        findings.append(Finding(where, "surfaces", "a platform binding (no docs, product or domains) must bind surfaces"))
     domains = data.get("domains")
     # A service with no norm domain may still bind its paths to surfaces (the review bot reads only that).
     if domains is None and surface_map:

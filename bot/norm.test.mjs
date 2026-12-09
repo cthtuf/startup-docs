@@ -123,5 +123,16 @@ if (existsSync(py) && existsSync(model)) {
   ok(false, 'tools/spec-check/spec_check/labels.py and model.py exist');
 }
 
+// A binding with no domains (surfaces only, or a platform binding) → no norm, not an error; a broken one with domains throws.
+{
+  const read = (text) => async () => text;
+  const platform = 'service: chat-backend\npaths:\n  code: [src]\n  tests: [tests]\nsurfaces:\n  chat: [src/chat/]\n';
+  ok(await N.loadBinding({ token: 't', full: 'o/r', headSha: 'h', read: read(platform) }) === null, 'loadBinding: a platform / surfaces-only binding → null (no norm)');
+  let threw = false;
+  try { await N.loadBinding({ token: 't', full: 'o/r', headSha: 'h', read: read('product: shop\ndomains:\n  calc:\n') }); } catch { threw = true; }
+  ok(threw, 'loadBinding: domains without docs.repo / docs.sha → throws');
+  ok(N.parseSurfaceMap(platform).surfaces.chat?.[0] === 'src/chat/', 'parseSurfaceMap reads a platform binding');
+}
+
 console.log(`\n${failures ? `FAIL (${failures} failed)` : 'PASS — norm slice'}`);
 process.exit(failures ? 1 : 0);

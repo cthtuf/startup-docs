@@ -111,6 +111,23 @@ surfaces:                           # optional: which surfaces the service's pat
   every requirement, so an incomplete map never narrows a review. `spec-check check` verifies each surface is in the
   vocabulary and each path matches a file. A service with no norm domain may bind surfaces only (no `domains`).
 
+- **Platform binding.** A service shared by every product — a platform repository the products fork — names no
+  product: its binding has no `docs`, `product` or `domains`, only `service`, `paths` and `surfaces`, and those
+  surfaces come from `spec/all/surfaces.yaml`. It pins no docs revision, so the same file travels unchanged into every
+  product fork, and `spec-check check` verifies its surfaces against any product's docs checkout. A product's own
+  service keeps the full binding (`docs`, `product`, its own surfaces too). A binding with no `domains` gives the
+  review bot no norm to slice — only the surface map.
+
+```yaml
+service: chat-backend                # a platform binding: no docs / product / domains
+paths:
+  code: [src]
+  tests: [tests]
+surfaces:
+  chat: [src/agent-core/, src/history/]
+  notify_email: [src/notify/]
+```
+
 - **Block style** for `docs`, `product`, `service` and `domains`: the bot reads these keys without a YAML parser.
 - **`docs.sha` moves only in an implementing PR.** A PR that implements a changed norm bumps `docs.sha` to the
   docs commit that holds the change, in the same PR as the code. `dev-monitor` shows how far each service lags.
