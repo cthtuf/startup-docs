@@ -19,6 +19,7 @@ import {
   fitReviewPrompt, promptBytes, diffOmittedFiles, coverageNote, promptTooLargeBody, PROMPT_TOO_LARGE_MARKER,
   parseRequirementFile, selectActiveRequirements, renderRequirementsSection, requirementsAttr, loadRequirements,
   coverageGaps, coverageFindings, mergeFindings, requirementsOmitted,
+  prSurfaces, declaredSurfaces, surfacesAttr, requirementSurfaces,
   planGateFindings, planGateSection, acFindings, acSection, applyDeterministic,
   specRecordsOf, specBasisCheck, specBasisSection, namedTexts,
 } from './review.mjs';
@@ -1005,6 +1006,36 @@ const cleanMerge = (over = {}) => ({
   globalThis.fetch = async () => reply(500, { message: 'boom' });
   ok(await loadRequirements({ cfg: qcfg, rc: {}, deps: { tokenFor } }).then(() => false, () => true), 'loadRequirements: GitHub 5xx → throws (the review turns it into review.requirements=error)');
   globalThis.fetch = realFetch;
+}
+
+// --- Surfaces: the PR's surfaces select the requirements ---
+{
+  const { parseSurfaceMap } = await import('./norm.mjs');
+  const map = parseSurfaceMap([
+    'docs:', '  repo: acme/docs', 'paths:', '  code: [src]', '  tests: [tests, e2e]',
+    'surfaces:', '  chat: [src/chat/, src/agui/]', '  admin:', '    - src/admin/', '    - src/shared/admin-*.ts', '  widget: src/widget/',
+  ].join('\n'));
+  ok(JSON.stringify(map.surfaces) === JSON.stringify({ chat: ['src/chat/', 'src/agui/'], admin: ['src/admin/', 'src/shared/admin-*.ts'], widget: ['src/widget/'] }) && map.tests.join(',') === 'tests,e2e',
+    'parseSurfaceMap: inline lists, "- path" lines, a scalar; paths.tests');
+  ok(Object.keys(parseSurfaceMap('docs:\n  repo: a/b\n').surfaces).length === 0, 'parseSurfaceMap: no surfaces block → empty');
+  const f = (...names) => names.map((filename) => ({ filename }));
+  const one = prSurfaces({ files: f('src/chat/x.ts', 'tests/chat.test.ts', 'package-lock.json'), map });
+  ok(one.filter && one.surfaces.join(',') === 'chat' && !one.unmapped.length, 'prSurfaces: mapped file → its surface; tests and lockfiles are neutral');
+  const two = prSurfaces({ files: f('src/agui/a.ts', 'src/shared/admin-x.ts'), map });
+  ok(two.filter && two.surfaces.join(',') === 'admin,chat', 'prSurfaces: globs and several surfaces');
+  const open = prSurfaces({ files: f('src/chat/x.ts', 'src/billing/y.ts'), map });
+  ok(!open.filter && open.unmapped.join(',') === 'src/billing/y.ts', 'prSurfaces: an unmapped file → no selection (every requirement)');
+  ok(!prSurfaces({ files: f('src/x.ts'), map: null }).filter, 'prSurfaces: no map → no selection');
+  ok(prSurfaces({ files: f('src/chat/x.ts'), map, declared: ['widget'] }).surfaces.join(',') === 'chat,widget', 'prSurfaces: declared surfaces only add');
+  ok(declaredSurfaces('Fix.\nSurfaces: chat, Widget  admin\nsurfaces: bad!x').join(',') === 'chat,widget,admin', 'declaredSurfaces: the body line(s), lower-cased, junk dropped');
+  ok(surfacesAttr(open) === 'all (unmapped 1)' && surfacesAttr(one) === 'chat' && surfacesAttr({ error: 'x' }) === 'error', 'surfacesAttr');
+  const req = (id, surfaces) => ({ id, status: 'active', path: `requirements/p/${id}.md`, meta: surfaces === undefined ? {} : { surfaces } });
+  const reqs = [req('REQ-1', ['chat']), req('REQ-2', ['admin']), req('REQ-3'), req('REQ-4', 'widget')];
+  ok(selectActiveRequirements(reqs, { product: 'p', surfaces: ['chat'] }).map((r) => r.id).join(',') === 'REQ-1,REQ-3', 'selectActiveRequirements: by surface + those naming none');
+  ok(selectActiveRequirements(reqs, { product: 'p' }).length === 4, 'selectActiveRequirements: no surfaces → every active one');
+  ok(requirementSurfaces(req('REQ-4', 'widget')).join(',') === 'widget', 'requirementSurfaces: a scalar is one surface');
+  const sec = renderRequirementsSection({ items: [req('REQ-1', ['chat'])].map((r) => ({ ...r, title: 't', body: 'b' })), source: 's', surfaces: ['chat'] });
+  ok(sec.includes('selected for surfaces chat'), 'renderRequirementsSection: the header names the selection');
 }
 
 // --- Coverage: fail closed when the bot did not see the whole PR ---

@@ -80,6 +80,46 @@ export function parseBinding(text) {
   return b;
 }
 
+// --- Surfaces: the binding's path → surface map (surfaces.py of spec-check checks it) ---
+const listOf = (v) => {
+  const s = scalar(v);
+  if (s.startsWith('[') && s.endsWith(']')) return s.slice(1, -1).split(',').map(scalar).filter(Boolean);
+  return s ? [s] : [];
+};
+
+// `surfaces:` (surface id → a path or a list of paths, inline `[a, b]` or `- a` lines) and `paths.tests` of a
+// spec-binding.yaml → { surfaces: {id: [paths]}, tests: [paths] }. Works on a surfaces-only binding (no domains). Pure.
+export function parseSurfaceMap(text) {
+  const surfaces = {};
+  let tests = [];
+  let top = null;
+  let child = null;
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (/^\s*(#|$)/.test(line)) continue;
+    const t = /^([A-Za-z_][\w-]*):(.*)$/.exec(line);
+    if (t) { top = t[1]; child = null; continue; }
+    const c = /^ {2}([A-Za-z0-9_][\w.-]*):(.*)$/.exec(line);
+    if (c) {
+      child = c[1];
+      if (top === 'surfaces') surfaces[child] = listOf(c[2]);
+      if (top === 'paths' && child === 'tests') tests = listOf(c[2]);
+      continue;
+    }
+    const item = /^\s+-\s+(.*)$/.exec(line);
+    if (item && child) {
+      if (top === 'surfaces') surfaces[child].push(scalar(item[1]));
+      if (top === 'paths' && child === 'tests') tests.push(scalar(item[1]));
+    }
+  }
+  return { surfaces, tests };
+}
+
+// I/O. The surface map at the PR head; no file → null. THROWS on a forge failure.
+export async function loadSurfaceMap({ token, full, headSha, bindingFile = BINDING_FILE, read = fileContent }) {
+  const text = await read(token, full, bindingFile, headSha);
+  return text == null ? null : parseSurfaceMap(text);
+}
+
 // --- The diff → candidate ids ---
 
 // New-side line numbers and text of a GitHub `patch` (added and context lines). Pure.

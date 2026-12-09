@@ -1,0 +1,9 @@
+# Product surfaces of the sample product (spec/README.md § Layout): where a person meets it.
+# Platform-wide surfaces go to spec/all/surfaces.yaml of a real docs repository.
+
+- id: checkout
+  name: Checkout page
+  description: The page where a buyer pays.
+
+- id: invoice_email
+  name: Invoice e-mail

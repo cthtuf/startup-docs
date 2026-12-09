@@ -136,6 +136,11 @@ prompt — the shared review contract from `review.contractSource` (three lenses
   no requirements — "(none for this repo)". A load failure does not fail the review (unlike the contract): the review runs
   without the section. The load outcome is the `review.requirements` attribute (`error`/`none`/a number) on the `review.material` span.
   The file format is described in `requirements/README.md` of the requirements repository.
+  **Selection by surface:** when the repo under review maps its paths to surfaces (`surfaces:` of its
+  `spec-binding.yaml`, spec/README.md), a code review keeps only the requirements whose `surfaces` meet the PR's (those
+  its changed files fall under, plus a `Surfaces: a, b` line of the PR body — it only adds) and those naming no
+  surface. Test paths and lockfiles are neutral; a changed file no surface claims, no map or an unreadable one → every
+  requirement (the attribute `review.surfaces`: the selection, `all (unmapped N)`, `all (no map)`, `error`).
 - **Acceptance-criteria coverage** (`review.acCoverage`, on by default; `ac.mjs`). A code PR that names its plan —
   `Implements plans/<slug>.md (<plan PR url>)` in the body, as `dev-implement` writes it — gets a check without the LLM:
   the plan is read from the default branch of the repo in that URL (else `acCoverage.plansRepo`, else

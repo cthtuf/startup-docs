@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import basis
+from . import basis, surfaces
 from .load import Docs
 from .model import PROFILES, Finding, Record, VocabularyItem
 
@@ -75,7 +75,7 @@ def layout(docs: Docs, product: str | None = None) -> list[Finding]:
 def run(docs: Docs, product: str | None = None) -> list[Finding]:
     from .profiles import PLUGINS
 
-    findings = basis.run(docs, product) + layout(docs, product)
+    findings = basis.run(docs, product) + layout(docs, product) + surfaces.check_vocabularies(docs) + surfaces.check_requirements(docs)
     norms, _ = domains(docs, product)
     for (_, dom), norm in sorted(norms.items()):
         plugin = PLUGINS.get(dom)

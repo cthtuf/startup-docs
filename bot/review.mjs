@@ -46,7 +46,7 @@ import { createGithubForge } from './forge/github.mjs';
 import { isBotUser } from './forge/common.mjs';
 import { span } from './telemetry.mjs';
 import { planGate, parseAcTable, acCoverage, planRefOf, scanAcTags } from './ac.mjs';
-import { loadBinding, loadNormSlice, touchedCandidates, renderNormSection, sliceRecords, BINDING_FILE } from './norm.mjs';
+import { loadBinding, loadNormSlice, touchedCandidates, renderNormSection, sliceRecords, loadSurfaceMap, BINDING_FILE } from './norm.mjs';
 import { t, fillPrompt, verdictLines, VERDICT_PREFIX } from './i18n.mjs';
 import { CONFIG, brand } from './config.mjs';
 
@@ -528,11 +528,20 @@ export function parseRequirementFile(text, path = '') {
   };
 }
 
-// Only `status: active` binds; the product's own requirements first, then `all/`, each by REQ number. Pure.
-export function selectActiveRequirements(reqs, { product = null } = {}) {
+// A requirement's surfaces (front matter `surfaces: [a, b]`); [] = every surface. Pure.
+export function requirementSurfaces(r) {
+  const v = r?.meta?.surfaces;
+  return (Array.isArray(v) ? v : v ? [v] : []).map(String).filter(Boolean);
+}
+
+// Only `status: active` binds; the product's own requirements first, then `all/`, each by REQ number. With `surfaces`
+// (the PR's, from prSurfaces) only the requirements naming one of them or naming none are kept. Pure.
+export function selectActiveRequirements(reqs, { product = null, surfaces = null } = {}) {
   const num = (id) => Number(/(\d+)/.exec(id)?.[1] ?? Infinity);
   const own = (r) => (product && r.path.split('/').at(-2) === product ? 0 : 1);
-  return (reqs || []).filter((r) => r && r.status === 'active')
+  const want = surfaces ? new Set(surfaces) : null;
+  const touches = (r) => { const rs = requirementSurfaces(r); return !want || !rs.length || rs.some((x) => want.has(x)); };
+  return (reqs || []).filter((r) => r && r.status === 'active' && touches(r))
     .sort((a, b) => own(a) - own(b) || num(a.id) - num(b.id) || a.id.localeCompare(b.id));
 }
 
@@ -540,7 +549,8 @@ export function selectActiveRequirements(reqs, { product = null } = {}) {
 // → the section, cut at maxBytes on a whole requirement. Pure.
 export function renderRequirementsSection(requirements) {
   if (!requirements || requirements.error) return '';
-  const head = `\n\n--- PRODUCT REQUIREMENTS (active; source ${requirements.source}) ---\n`;
+  const scope = requirements.surfaces ? `; selected for surfaces ${requirements.surfaces.join(', ') || '(none)'} + those naming no surface` : '';
+  const head = `\n\n--- PRODUCT REQUIREMENTS (active; source ${requirements.source}${scope}) ---\n`;
   const items = requirements.items || [];
   if (!items.length) return `${head}(none for this repo)`;
   const cap = requirements.maxBytes ?? 24000;
@@ -601,7 +611,8 @@ export async function loadRequirements({ cfg, rc, appId, appKey, forge = createG
     }
   }
   return {
-    items: selectActiveRequirements(reqs, { product: rc?.product }),
+    items: selectActiveRequirements(reqs, { product: rc?.product, surfaces: rc?.surfaces ?? null }),
+    surfaces: rc?.surfaces ?? null,
     all: reqs, // every status — the plan merge gate tells «missing» from «not active»
     source: `${q.repo.split('/').pop()}/${base}@${ref}`,
     maxBytes: q.maxBytes ?? 24000,
@@ -1101,6 +1112,44 @@ export function coverageNote({ omitted = [], dropped = [], max = 20 }) {
   return parts.length ? `\n\n${parts.join('\n\n')}` : '';
 }
 
+// --- Surfaces of a pull request → which requirements apply ---
+const SURFACE_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
+
+// `Surfaces: a, b` line(s) of the PR body. They only ADD to the mapped surfaces: an author cannot narrow a review
+// by leaving a surface out. Pure.
+export function declaredSurfaces(body) {
+  const out = new Set();
+  for (const m of String(body || '').matchAll(/^\s*surfaces\s*:\s*(.+)$/gim)) {
+    for (const x of m[1].split(/[,\s]+/)) if (SURFACE_ID_RE.test(x.trim().toLowerCase())) out.add(x.trim().toLowerCase());
+  }
+  return [...out];
+}
+
+// The surfaces a PR touches, from the service's surface map. Test paths and files the coverage gate ignores
+// (lockfiles, binaries) are neutral. A changed file no surface claims makes the selection impossible → filter=false:
+// every requirement stays (fail open on selection, never on coverage). No map → filter=false. Pure.
+export function prSurfaces({ files, map, declared = [] }) {
+  const res = Object.entries(map?.surfaces || {}).map(([id, paths]) => [id, paths.map(codeownersGlobToRe)]);
+  const neutral = [...DEFAULT_COVERAGE_IGNORE, ...(map?.tests || []).map((p) => (p.endsWith('/') ? p : `${p}/`))].map(codeownersGlobToRe);
+  const found = new Set(declared);
+  const unmapped = [];
+  for (const f of files || []) {
+    const hit = res.filter(([, rx]) => rx.some((re) => re.test(f.filename))).map(([id]) => id);
+    hit.forEach((id) => found.add(id));
+    if (!hit.length && !neutral.some((re) => re.test(f.filename))) unmapped.push(f.filename);
+  }
+  const filter = res.length > 0 && unmapped.length === 0;
+  return { surfaces: [...found].sort(), unmapped, filter };
+}
+
+// Span attribute review.surfaces: the selection, or why there is none. Pure.
+export function surfacesAttr(s) {
+  if (!s) return undefined;
+  if (s.error) return 'error';
+  if (!s.filter) return s.unmapped?.length ? `all (unmapped ${s.unmapped.length})` : 'all (no map)';
+  return s.surfaces.join(',') || '(none)';
+}
+
 // --- Coverage: fail closed when the bot did not see the whole PR ---
 // A file the reviewer did not see: its patch was cut by maxDiffChars, or the forge sent no patch for a file that does
 // change lines (GitHub drops the patch of a large file). Generated / binary files the review cannot read anyway are
@@ -1196,7 +1245,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
 
     const diffText = buildDiffText(files, cfg.maxDiffChars);
     const prDescription = prDescriptionOf(pr);
-    let system, user, contractSource = null, requirements = null, dropped = [], gates = null, ac = null, norm = null;
+    let system, user, contractSource = null, requirements = null, dropped = [], gates = null, ac = null, norm = null, surf = null;
     await span('review.material', { 'review.mode': usePlan ? 'plan' : 'code', 'review.doc_kinds': usePlan ? doc.kinds.join(',') : undefined, 'review.files': files.length }, async (sm) => {
       if (usePlan) {
         // Ground on the PLAN + the ecosystem it must conform to + components.md (what already exists) — not code.
@@ -1218,7 +1267,8 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
         // Contract first: a broken/unreachable one fails the review before the (costly) clone.
         const contract = await loadReviewContract({ cfg, rc, forge });
         const reviewMd = await forge.fileContent(token, full, rc.reviewFile, baseRef); // from BASE (PR can't rewrite its rules)
-        requirements = await gatherRequirements({ cfg, rc, forge });
+        surf = await span('review.surfaces', () => gatherSurfaces({ forge, token, cfg, full, headSha, files, pr }));
+        requirements = await gatherRequirements({ cfg, rc: surf.filter ? { ...rc, surfaces: surf.surfaces } : rc, forge });
         // AC coverage: the merged plan this PR implements (`Implements plans/<slug>.md …` in the body), its rows for this repo.
         ac = await span('review.ac', () => gatherAcPlan({ forge, token, cfg, rc, full, pr }));
         // Norm slice: the service's spec-binding.yaml at head → the records the diff touches, at the pinned docs SHA.
@@ -1245,6 +1295,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
       sm.setAttributes({
         'review.prompt_chars': system.length + user.length, 'review.prompt_bytes': promptBytes(system, user),
         'review.contract': contractSource || undefined, 'review.requirements': requirementsAttr(requirements),
+        'review.surfaces': surfacesAttr(surf),
         'review.dropped': dropped.join(',') || undefined,
         'review.plan_gate': gates ? (gates.gates.some((g) => g.blocked) ? 'blocked' : gates.gates.some((g) => g.missing.length) ? 'exception' : 'pass') : undefined,
         'review.ac': ac ? (ac.error ? 'error' : ac.skipped ? 'skipped' : ac.missing.length || ac.unknown.length ? 'missing' : 'ok') : undefined,
@@ -1315,6 +1366,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
       ac: ac ? { slug: ac.slug, missing: ac.missing?.map((m) => m.ac), unknown: ac.unknown?.map((u) => u.ref), skipped: ac.skipped, error: ac.error } : undefined,
       norm: norm ? { records: norm.items?.map((r) => `${r.domain}/${r.id}`), omitted: norm.omitted, error: norm.error } : undefined,
       coverage: { unseen: gaps.unseen, blocked: coverage.block.length > 0, requirementsOmitted: requirementsOmitted(requirements) },
+      surfaces: surf ? { selected: surf.filter ? surf.surfaces : null, unmapped: surf.unmapped?.length || 0, error: surf.error } : undefined,
     };
   } finally {
     // Release on success AND on a transient throw so a redelivery re-claims; a crash (no release) heals via staleMs.
@@ -1430,6 +1482,19 @@ function readCheckoutText(dir, path) {
     return readFileSync(join(dir, path), 'utf8');
   } catch {
     return null;
+  }
+}
+
+// The surfaces a code PR touches (spec-binding.yaml `surfaces:` at head + the body's `Surfaces:` line). Best-effort:
+// a failure → {error}, and the review keeps every requirement.
+async function gatherSurfaces({ forge, token, cfg, full, headSha, files, pr }) {
+  const q = cfg.review?.norm || {};
+  try {
+    const map = await loadSurfaceMap({ token, full, headSha, bindingFile: q.bindingFile || BINDING_FILE, read: forge.fileContent });
+    return prSurfaces({ files, map, declared: declaredSurfaces(pr?.body) });
+  } catch (e) {
+    console.warn(`docs-bot: surface map unreadable for ${full} — keeping every requirement: ${e.message}`);
+    return { error: e.message, filter: false, surfaces: [], unmapped: [] };
   }
 }
 
