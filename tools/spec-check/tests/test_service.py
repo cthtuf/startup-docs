@@ -740,6 +740,7 @@ def test_impact_names_records_dependents_surfaces_and_unlabeled(tmp_path: Path) 
     assert found.touched == {"calc": {"rate": ["app/overview.py::rate", "app/ui/rate.ts:1"], "net": ["spec-binding.yaml"]}}
     assert found.unlabeled == ["app/overview.py::helper"]
     assert "- `shop/calc/rate` — Rate: `app/overview.py::rate`, `app/ui/rate.ts:1`" in text
+    assert "- `app/overview.py`: `helper`" in text
     assert "### Depending on them" in text and "- Overview" in text
     assert "- without a labelled test (`tests: todo`): `rate`" in text
     assert json.loads(impact.as_json(service, found))["records"] == ["shop/calc/net", "shop/calc/rate"]
@@ -759,9 +760,21 @@ def test_impact_lists_idless_changed_lines_of_watched_non_python_files(tmp_path:
     assert found.unlabeled_lines == ["app/thresholds.yaml:2", "app/thresholds.yaml:3"]
     assert found.touched == {"calc": {"rate": ["app/thresholds.yaml:4"]}}
     assert "### Changed watched files without a label (under `watch`)" in text
-    assert "- `app/thresholds.yaml:2`" in text and "app/thresholds.yaml:4`" not in text.split("without a label (under `watch`)")[-1]
+    assert "- `app/thresholds.yaml`: 2-3" in text and "4" not in text.split("without a label (under `watch`)")[-1]
     assert "config/thresholds.yaml" not in text
     assert json.loads(impact.as_json(service, found))["unlabeled_lines"] == found.unlabeled_lines
+
+
+def test_report_groups_unlabeled_by_file_with_line_ranges_and_a_cap() -> None:
+    """One bullet per file: functions in a row, adjacent lines as ranges; past `REPORT_FILES` — a count."""
+    found = impact.Impact()
+    found.unlabeled = ["a.py::f", "a.py::g", "b.py::h"]
+    found.unlabeled_lines = ["c.yaml:76", "c.yaml:77", "c.yaml:78", "c.yaml:81", "d.yaml:5"]
+    rows = impact._functions(found.unlabeled) + impact._lines(found.unlabeled_lines)
+    assert rows == ["`a.py`: `f`, `g`", "`b.py`: `h`", "`c.yaml`: 76-78, 81", "`d.yaml`: 5"]
+    many = impact._listed([f"`f{n}.yaml`: 1" for n in range(impact.REPORT_FILES + 3)])
+    assert len(many) == impact.REPORT_FILES + 1 and many[-1].startswith("- …and 3 more files")
+    assert impact._listed([]) == ["- none"]
 
 
 def test_impact_does_not_list_the_binding_file_as_a_watched_file(tmp_path: Path) -> None:
