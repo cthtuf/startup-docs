@@ -144,10 +144,50 @@ def report(service: Service, found: Impact) -> str:
         parts += ["`spec-binding.yaml` changed.", ""]
     for ctx in service.contexts:
         parts += ctx.plugin.impact_lines(ctx, found.touched.get(ctx.domain, {}))
-    parts += ["### Changed functions without a label (under `watch`)", "", *([f"- `{r}`" for r in found.unlabeled] or ["- none"]), ""]
-    parts += ["### Changed watched files without a label (under `watch`)", "",
-              *([f"- `{r}`" for r in found.unlabeled_lines] or ["- none"]), ""]
+    parts += ["### Changed functions without a label (under `watch`)", "", *_listed(_functions(found.unlabeled)), ""]
+    parts += ["### Changed watched files without a label (under `watch`)", "", *_listed(_lines(found.unlabeled_lines)), ""]
     return "\n".join(parts)
+
+
+#: At most this many files in one list of the report; the rest is a count (the JSON keeps them all).
+REPORT_FILES = 15
+
+
+def _by_file(refs: list[str], sep: str) -> dict[str, list[str]]:
+    """`path<sep>item` → items per file, in the order of `refs`."""
+    found: dict[str, list[str]] = defaultdict(list)
+    for ref in refs:
+        path, item = ref.rsplit(sep, 1)
+        found[path].append(item)
+    return found
+
+
+def _ranges(numbers: list[int]) -> str:
+    """`[76, 77, 78, 81]` → `76-78, 81`."""
+    spans: list[list[int]] = []
+    for n in sorted(set(numbers)):
+        if spans and n == spans[-1][1] + 1:
+            spans[-1][1] = n
+        else:
+            spans.append([n, n])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
+
+
+def _functions(refs: list[str]) -> list[str]:
+    return [f"`{path}`: " + ", ".join(f"`{fn}`" for fn in fns) for path, fns in _by_file(refs, "::").items()]
+
+
+def _lines(refs: list[str]) -> list[str]:
+    return [f"`{path}`: {_ranges([int(n) for n in ns])}" for path, ns in _by_file(refs, ":").items()]
+
+
+def _listed(rows: list[str]) -> list[str]:
+    """Bullets of one row per file, cut at `REPORT_FILES`; `- none` when empty."""
+    if not rows:
+        return ["- none"]
+    shown = [f"- {r}" for r in rows[:REPORT_FILES]]
+    rest = len(rows) - REPORT_FILES
+    return [*shown, f"- …and {rest} more files (`--json` lists them all)"] if rest > 0 else shown
 
 
 def as_json(service: Service, found: Impact) -> str:
