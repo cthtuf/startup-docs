@@ -128,7 +128,8 @@ def check_binding(root: Path, product: str, surface_map: dict[str, tuple[str, ..
     for sid, paths in surface_map.items():
         where = f"surfaces.{sid}"
         if sid not in known:
-            findings.append(Finding("spec-binding.yaml", where, f"no surface '{sid}' in spec/{PLATFORM}/{VOCABULARY} or spec/{product}/{VOCABULARY}"))
+            within = f"spec/{PLATFORM}/{VOCABULARY}" + ("" if product == PLATFORM else f" or spec/{product}/{VOCABULARY}")
+            findings.append(Finding("spec-binding.yaml", where, f"no surface '{sid}' in {within}"))
         for p in paths:
             if not any(root.glob(p.rstrip("/") or ".")):
                 findings.append(Finding("spec-binding.yaml", where, f"'{p}' matches nothing"))

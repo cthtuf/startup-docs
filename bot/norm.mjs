@@ -275,6 +275,8 @@ export async function loadBinding({ token, full, headSha, bindingFile = BINDING_
   const text = await read(token, full, bindingFile, headSha);
   if (text == null) return null;
   const binding = parseBinding(text);
+  // No norm domain bound (a surfaces-only binding, a platform binding): nothing to review against — not an error.
+  if (!binding && !/^domains:/m.test(text)) return null;
   if (!binding) throw new Error(`${bindingFile}: no docs.repo / docs.sha (40 hex) / product / domains`);
   return binding;
 }

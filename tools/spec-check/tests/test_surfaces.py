@@ -78,3 +78,46 @@ def test_malformed_surface_map_is_reported(tmp_path: Path) -> None:
     svc, docs = setup(tmp_path, binding={**BINDING, "surfaces": ["chat"]})
     service, findings, _ = open_service(svc, docs)
     assert service is None and any("surfaces" in str(f) and "must map" in str(f) for f in findings)
+
+
+def _platform_service(root: Path, binding: dict) -> None:
+    write(root, {"src/chat/turn.ts": "", "src/notify/mail.ts": "", "tests/x.test.ts": ""})
+    (root / "spec-binding.yaml").write_text(yaml.safe_dump(binding, sort_keys=False), encoding="utf-8")
+
+
+def test_platform_binding_binds_platform_surfaces_without_a_pin(tmp_path: Path) -> None:
+    docs, svc = tmp_path / "docs", tmp_path / "svc"
+    make_docs(docs, **{"spec/all/surfaces.yaml": PLATFORM, "spec/shop/surfaces.yaml": PRODUCT})
+    _platform_service(svc, {"service": "chat-backend", "paths": {"code": ["src"], "tests": ["tests"]},
+                            "surfaces": {"chat": ["src/chat/"], "widget": ["src/notify/**"]}})
+    service, findings, errors = open_service(svc, docs)
+    assert service is not None and not errors, (findings, errors)
+    assert service.binding.platform and service.binding.product == "all" and not service.binding.docs_sha
+    assert not [f for f in findings if "spec-binding.yaml" in str(f)], findings
+
+
+def test_platform_binding_sees_only_platform_surfaces(tmp_path: Path) -> None:
+    docs, svc = tmp_path / "docs", tmp_path / "svc"
+    make_docs(docs, **{"spec/all/surfaces.yaml": PLATFORM, "spec/shop/surfaces.yaml": PRODUCT})
+    _platform_service(svc, {"service": "chat-backend", "paths": {"code": ["src"], "tests": ["tests"]},
+                            "surfaces": {"overview": ["src/chat/"]}})
+    _, findings, _ = open_service(svc, docs)
+    msgs = [str(f) for f in findings]
+    assert any("'overview'" in m and "spec/all/surfaces.yaml" in m and "spec/all/surfaces.yaml or" not in m for m in msgs), msgs
+
+
+def test_platform_binding_must_bind_surfaces_and_half_bindings_are_errors(tmp_path: Path) -> None:
+    from spec_check.binding import load_binding
+    svc = tmp_path / "svc"
+    _platform_service(svc, {"service": "s", "paths": {"code": ["src"], "tests": ["tests"]}})
+    b, findings = load_binding(svc)
+    assert b is None and any("must bind surfaces" in str(f) for f in findings)
+    # a product without docs is not a platform binding: the missing pin is reported
+    _platform_service(svc, {"product": "shop", "service": "s", "paths": {"code": ["src"], "tests": ["tests"]}, "surfaces": {"chat": ["src/chat/"]}})
+    b, findings = load_binding(svc)
+    assert b is None and any("docs.repo" in str(f) for f in findings)
+    # product: all is reserved for the platform binding
+    _platform_service(svc, {"docs": {"repo": "a/b", "sha": "0" * 40}, "product": "all", "service": "s",
+                            "paths": {"code": ["src"], "tests": ["tests"]}, "surfaces": {"chat": ["src/chat/"]}})
+    b, findings = load_binding(svc)
+    assert b is None and any("platform binding has no product" in str(f) for f in findings)

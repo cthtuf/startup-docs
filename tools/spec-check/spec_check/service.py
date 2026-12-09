@@ -71,7 +71,8 @@ def open_service(service_root: Path, docs_root: Path, *, name: str | None = None
         return None, findings, []
     errors: list[str] = []
     head = head_sha(docs_root)
-    if head != binding.docs_sha:
+    # A platform binding pins no docs revision: its surfaces are checked against any product docs checkout.
+    if not binding.platform and head != binding.docs_sha:
         msg = f"docs checkout is at {head or 'no git HEAD'}, the binding pins {binding.docs_sha}"
         if not allow_sha_mismatch:
             return None, findings, [f"{msg}: check out docs at the pinned SHA (or pass --allow-sha-mismatch for a local run)"]
