@@ -150,6 +150,32 @@ export const TOOLS_NOTE = '\n\n--- TOOLS ---\nYou may call the tools (get_requir
   'read the requirements whose titles may concern this change, and the code around the diff when the diff alone does ' +
   'not settle a finding. Then answer with the review JSON only.';
 
+// The first balanced top-level JSON object in a text (string-aware), parsed — or null. A model may wrap the answer
+// in prose or append tool-call markup after it. Pure.
+export function extractJsonObject(text) {
+  const s = String(text ?? '');
+  for (let start = s.indexOf('{'); start >= 0; start = s.indexOf('{', start + 1)) {
+    let depth = 0;
+    let inStr = false;
+    for (let i = start; i < s.length; i++) {
+      const ch = s[i];
+      if (inStr) {
+        if (ch === '\\') i++;
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') inStr = true;
+      else if (ch === '{') depth++;
+      else if (ch === '}' && --depth === 0) {
+        try {
+          const v = JSON.parse(s.slice(start, i + 1));
+          if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+        } catch { /* not this one */ }
+        break;
+      }
+    }
+  }
+  return null;
+}
+
 // The bounded tool loop. llm.chat (core.mjs makeLlm) → the final answer text + a transcript of what was fetched.
 // Without llm.chat (a stub, an old client) → one plain call. After maxRounds, or once the fetched text passes
 // maxTotalBytes, the reviewer must answer: a last call without tools, asking for JSON.
@@ -181,8 +207,16 @@ export async function reviewWithTools({ llm, system, user, ctx, maxRounds = 6, m
     }
   }
   messages.push({ role: 'user', content: 'Answer now with the review JSON only.' });
-  const last = await llm.chat(messages, { json: true });
-  return { content: String(last.content || ''), transcript: fetched.join('\n\n'), calls };
+  // A reasoning backend may answer the JSON-mode call after tool rounds with an empty content (seen with DeepSeek
+  // through LiteLLM): one more try without response_format, the instruction alone asking for JSON.
+  // DeepSeek may also write raw tool-call markup into the content when no tools are offered: then the tools are
+  // offered with tool_choice:none. The first answer that holds a JSON object wins; else the last one is returned.
+  let content = '';
+  for (const opts of [{ json: true }, { tools: TOOL_DEFS, toolChoice: 'none', json: false }, { json: false }]) {
+    content = String((await llm.chat(messages, opts)).content || '');
+    if (extractJsonObject(content)) break;
+  }
+  return { content, transcript: fetched.join('\n\n'), calls };
 }
 
 // What the reviewer fetched, for the skeptic (verify) — capped. Pure.

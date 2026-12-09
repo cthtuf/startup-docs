@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, rmSync } from 'node
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runTool, reviewWithTools, requirementsIndexSection, fetchedSection, TOOL_DEFS } from './tools.mjs';
+import { runTool, reviewWithTools, requirementsIndexSection, fetchedSection, TOOL_DEFS, extractJsonObject } from './tools.mjs';
 
 let failures = 0;
 const ok = (cond, msg) => { console.log(`${cond ? '✓' : '✗'} ${msg}`); if (!cond) failures++; };
@@ -72,6 +72,17 @@ try {
   const prose = [{ content: 'Let me think about it.' }, { content: '{"verdict":"comment"}' }];
   const p = await reviewWithTools({ llm: Object.assign(async () => '', { chat: async () => prose.shift() }), system: 'S', user: 'U', ctx });
   ok(p.content === '{"verdict":"comment"}', 'loop: a prose answer → asked again for the JSON');
+  // An empty JSON-mode answer → one more try without JSON mode.
+  const modes = [];
+  const empty = [{ content: 'thinking out loud' }, { content: '' }, { content: '{"verdict":"approve"}' }];
+  const e = await reviewWithTools({ llm: Object.assign(async () => '', { chat: async (m, o) => { modes.push(o.json); return empty.shift(); } }), system: 'S', user: 'U', ctx });
+  ok(e.content === '{"verdict":"approve"}' && modes.join(',') === 'false,true,false', 'loop: an empty JSON-mode answer → retried (tools offered, tool_choice none)');
+  const seenOpts = [];
+  const dsml = [{ content: 'x' }, { content: '<｜DSML｜ invoke name="read_file">' }, { content: 'Here: {"verdict":"comment","summary":"a } b"} done' }];
+  const d = await reviewWithTools({ llm: Object.assign(async () => '', { chat: async (m, o) => { seenOpts.push(o); return dsml.shift(); } }), system: 'S', user: 'U', ctx });
+  ok(d.content.includes('"verdict":"comment"') && seenOpts[2].toolChoice === 'none' && seenOpts[2].tools, 'loop: tool-call markup instead of JSON → offered tools with tool_choice none');
+  ok(extractJsonObject('{"verdict":"x","s":"he said \\"}\\" ok"}<｜DSML｜ calls>')?.verdict === 'x' && extractJsonObject('no json') === null && extractJsonObject('[1] {bad} {"a":1}')?.a === 1,
+    'extractJsonObject: braces in strings, trailing markup, skips invalid candidates');
   // A client without chat → one plain call.
   const plain = await reviewWithTools({ llm: async (s, u) => `${s}|${u}`, system: 'S', user: 'U', ctx });
   ok(plain.content === 'S|U' && plain.calls === 0, 'loop: no llm.chat → a plain call');

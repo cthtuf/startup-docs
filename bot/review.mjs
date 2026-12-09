@@ -48,7 +48,7 @@ import { span } from './telemetry.mjs';
 import { planParts, seenFiles, partDiffText, partSection, mergePartReviews, buildSynthesisUserMessage, mapLimit } from './chunks.mjs';
 import { parseUnifiedDiff } from './forge/forgejo.mjs';
 import { diffCommits, openRepoClone } from './clone.mjs';
-import { reviewWithTools, requirementsIndexSection, fetchedSection, TOOLS_NOTE } from './tools.mjs';
+import { reviewWithTools, requirementsIndexSection, fetchedSection, TOOLS_NOTE, extractJsonObject } from './tools.mjs';
 import { planGate, parseAcTable, acCoverage, planRefOf, scanAcTags } from './ac.mjs';
 import { loadBinding, loadNormSlice, touchedCandidates, renderNormSection, sliceRecords, loadSurfaceMap, BINDING_FILE } from './norm.mjs';
 import { t, fillPrompt, verdictLines, VERDICT_PREFIX } from './i18n.mjs';
@@ -319,7 +319,8 @@ function parseLooseJson(content) {
     const p = JSON.parse(cleaned);
     return p && typeof p === 'object' ? p : null;
   } catch {
-    return null;
+    // Prose around the object, or tool-call markup after it: the first balanced JSON object.
+    return extractJsonObject(cleaned);
   }
 }
 

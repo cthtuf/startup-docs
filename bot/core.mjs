@@ -319,7 +319,7 @@ async function httpError(r) {
 export function makeLlm({ base, key, model, temperature = 0.1, extraBody, stream = false, timeoutMs = 570000 }) {
   // (messages, {tools, json}) → the assistant message {content, tool_calls, reasoning_content}. `json` (default true)
   // asks for a JSON object; a tool round sends `tools` and no response_format (not every backend combines them).
-  const request = (messages, { tools = null, json = true } = {}) => span('llm.chat', {
+  const request = (messages, { tools = null, toolChoice = null, json = true } = {}) => span('llm.chat', {
     'gen_ai.request.model': model, 'llm.stream': stream, 'llm.tools': tools ? tools.length : undefined,
     'llm.prompt_chars': messages.reduce((n, m) => n + String(m.content || '').length, 0),
   }, async (s) => {
@@ -328,6 +328,7 @@ export function makeLlm({ base, key, model, temperature = 0.1, extraBody, stream
       model,
       ...(json ? { response_format: { type: 'json_object' } } : {}),
       ...(tools ? { tools } : {}),
+      ...(tools && toolChoice ? { tool_choice: toolChoice } : {}),
       messages,
     };
     if (temperature !== null && temperature !== undefined) payload.temperature = temperature;
