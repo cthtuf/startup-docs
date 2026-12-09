@@ -107,9 +107,8 @@ def test_matrix_and_map_work_through_the_profile(tmp_path: Path, capsys: pytest.
     ]
     assert rows["REQ-2"]["verified"] and data["not_verified"] == ["REQ-1"]  # REQ-1 is the calc example's
 
-    out = tmp_path / "out"
-    assert main(["map", "--service", str(svc), "--docs", str(docs), "--out", str(out)]) == 0
-    text = (out / "spec/example/access/MAP.invoices.md").read_text(encoding="utf-8")
+    assert main(["map", "--service", str(svc), "--docs", str(docs), "--write"]) == 0
+    text = (svc / "spec/MAP.access.md").read_text(encoding="utf-8")
     assert text.startswith("# Map: example/access — invoices\n")
     assert "| `default` | deny |" in text
     assert "| Accountant | default | allow `accountant_edits_draft_invoices` (if)<br>deny `issued_invoices_are_not_edited` (if) |" in text

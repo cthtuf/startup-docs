@@ -151,11 +151,10 @@ prompt — the shared review contract from `review.contractSource` (three lenses
   pinned `docs.sha`**; the principles those records cite come along. The `NORM (touched records)` section is capped at
   `review.norm.maxBytes` (16000) on whole records; it informs the norm lens of the contract, it does not block by itself.
   No binding → no section; a failure → `(unavailable: …)` and the review runs (`review.norm` span attribute: count or `error`).
-- **MAP publishing** (`specMap.autoMerge`, on by default; `publish-map.mjs`). Not a webhook: the reusable workflow
-  `.github/workflows/spec-map.yml`, called by a service's CI on its default branch, runs `spec-check map` against the
-  pinned docs and hands the files to `publish-map.mjs`, which opens a `doc-bot/spec-map-<service>` PR in the docs repo
-  with the docs-bot App token and merges it like a card PR. Only `spec/<product>/<domain>/MAP.<service>.md` and
-  `spec/<product>/matrix.<service>.json` of that service are written; an unchanged MAP writes nothing.
+- **MAP and matrix** are not the bot's: they live in the service repo (`spec/MAP.<domain>.md`, `spec/matrix.json`),
+  the developer regenerates them with the code and the reusable workflow `.github/workflows/spec-check.yml` only
+  verifies them (spec/README.md § MAP and matrix). Nothing writes into the docs repo from a service's CI. The norm
+  slice skips them (`GENERATED_PATTERN` in `norm.mjs`, mirrored in spec-check): they quote record ids, they are not labels.
 - **Autonomy:** `approve` (no findings ≥`minConfidence` and no sensitive paths touched) /
   `request_changes` (inline comments) / `comment`+`@mention` of the owners from `ownersFile` (base CODEOWNERS) —
   only for a genuine question for a human (checked by a separate pass, see below).
@@ -231,7 +230,7 @@ prompt**; everything else (the `pull_request`/`workflow_run` triggers, guards, d
 - **Detecting docs PRs (`docKindsOf`):** four kinds — **plan** (`plans/<slug>.md`, top-level, NOT
   `plans/<slug>/reviews/*`; or a `plan/`/`bugfix-plan/`/`bugfix/` head branch), **ecosystem** (`ecosystem/**/*.md`,
   deletions included), **requirement** (`requirements/<product>/REQ-n.md`) and **spec** (`spec/**`: records, vocabularies,
-  the format and its profiles; NOT the generated `MAP.<service>.md` / `matrix.<service>.json`). In `plan` mode the bot
+  the format and its profiles; NOT legacy `MAP.<service>.md` / `matrix.<service>.json` copies of the former publishing). In `plan` mode the bot
   reviews a PR if it has at least one kind; other PRs (bot code, workflows, images) are left alone — on the review command
   the bot says so in a PR comment (`review.notDocsPr`) instead of only a log line. A mixed PR gets one review across all kinds.
 - **Material (`gatherPlanMaterial`):** from a clone at head — the changed plans / ecosystem docs / requirements in full;
@@ -401,7 +400,7 @@ bot is the GitHub App bot, exactly as before. The core gets a provider object
 GitHub's shape (`filename/status/patch`, a review's `state`, a comment's `line/side`). The provider also gives the webhook
 header names, signature verification, event normalisation, the clone URL and git auth header, `webUrl(kind, …)` for links
 to people. The plan merge gate, AC coverage and norm slice readers also go through the provider;
-`publish-map.mjs` (run in GitHub Actions) and the digest are GitHub only.
+The digest is GitHub only.
 
 | | GitHub (`FORGE=github`, default) | Forgejo (`FORGE=forgejo`) |
 |---|---|---|
@@ -460,7 +459,7 @@ that Service from inside the cluster, so no Ingress is needed. `FORGE_TOKEN` and
 the rest of the env and an optional `config.local.json` (`BOT_CONFIG_LOCAL`, e.g. a mounted ConfigMap) from config.
 Set `BOT_SWEEP=true`: with no redelivery the sweep is how events lost on a restart come back. The bot user needs write
 access to the repos it reviews and carries cards to, and must be on the merge whitelist of protected branches if
-`card.autoMerge` is on. The GitHub Actions workflows (`doc-sync.yml`, `digest.yml`, `spec-map.yml`) are GitHub-side and
+`card.autoMerge` is on. The GitHub Actions workflows (`doc-sync.yml`, `digest.yml`, `spec-check.yml`) are GitHub-side and
 are not used by a Forgejo instance; `reconcile.mjs` and `effective.mjs` run by hand with the same env.
 
 ## PR digest (`digest.yml`)

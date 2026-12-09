@@ -27,13 +27,24 @@ SPEC_TAG_PATTERN = r"\bspec:[ \t]*([a-z0-9][a-z0-9_-]*/[A-Za-z0-9_.-]+(?:[ \t]*,
 LABEL_CALL_PATTERN = r"(?:@(?:[A-Za-z_][A-Za-z0-9_]*\.)*|\.mark\.)([A-Za-z_][A-Za-z0-9_]*)\(([^)]*)"
 QUOTED_ID_PATTERN = r"[\"']([A-Za-z0-9_.-]+)[\"']"
 BINDING_FILE = "spec-binding.yaml"
+# Generated files kept in the service repo (spec/README.md § MAP and matrix): `spec/MAP.<domain>.md`, `spec/matrix.json`.
+# They quote record ids, so they are never read as labels.
+GENERATED_PATTERN = r"^spec/(?:MAP\.[a-z0-9][a-z0-9_-]*\.md|matrix\.json)$"
+GENERATED_DIR = "spec"
+MATRIX_FILE = "matrix.json"
 
 SPEC_TAG = re.compile(SPEC_TAG_PATTERN)
 LABEL_CALL = re.compile(LABEL_CALL_PATTERN)
 QUOTED_ID = re.compile(QUOTED_ID_PATTERN)
+GENERATED_RE = re.compile(GENERATED_PATTERN)
 MAX_SCAN_BYTES = 1_000_000
 #: Test kinds a marker may carry (`kind=`): the definition, agreement of implementations, a known deviation.
 KINDS = ("definition", "variants", "deviation")
+
+
+def is_generated(rel: str) -> bool:
+    """A generated MAP or matrix (service-relative path)."""
+    return bool(GENERATED_RE.match(rel))
 
 
 def spec_tags_in(text: str) -> list[tuple[str, str]]:
@@ -270,7 +281,7 @@ def scan(root: Path, code: Iterable[str], tests: Iterable[str], decorators: Iter
     labels: list[Label] = []
     marks: list[Mark] = []
     for rel in files(root, code):
-        if rel in test_files:
+        if rel in test_files or is_generated(rel):
             continue
         text = _text(root / rel)
         if text is None:
@@ -279,6 +290,8 @@ def scan(root: Path, code: Iterable[str], tests: Iterable[str], decorators: Iter
             labels += [lab for fn in functions(root, rel, dec) for lab in fn.labels]
         labels += [Label("spec", rid, rel, None, n, (), domain) for n, domain, rid in _tag_lines(text)]
     for rel in sorted(test_files):
+        if is_generated(rel):
+            continue
         text = _text(root / rel)
         if text is None:
             continue

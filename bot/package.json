@@ -25,7 +25,6 @@
     "test:ac": "node ac.test.mjs",
     "test:norm": "node norm.test.mjs",
     "test:req-frontmatter": "node req-frontmatter.test.mjs",
-    "publish-map": "node publish-map.mjs",
     "redeliver": "node redeliver.mjs"
   }
 }

@@ -1,0 +1,113 @@
+name: spec-check
+
+# Reusable workflow: verify a service against the norm (spec/README.md § MAP and matrix). Read-only: it writes nowhere.
+# A service with a spec-binding.yaml calls it on its pull requests (and, if you like, on pushes to its default branch):
+#
+#   on: { pull_request: {}, push: { branches: [main] } }
+#   jobs:
+#     spec-check:
+#       uses: <org>/<docs-repo>/.github/workflows/spec-check.yml@main
+#       secrets:
+#         docs-ssh-key: ${{ secrets.<DOCS_REPO>_READ_KEY }}   # a read-only deploy key of the docs repo (org secret)
+#
+# 1. `spec-check check` — the binding and the labels against the norm at the pinned docs.sha;
+# 2. `spec-check map --check` — spec/MAP.<domain>.md and spec/matrix.json in the service are byte-equal to a
+#    regeneration (the developer commits them with the code; the pre-commit hook `spec-map` does it on commit);
+# 3. `spec-check golden` — opt-in (`golden: true`) and only when the binding declares domains.calc.golden; it runs the
+#    service's own test, so `golden-setup` installs what that test needs (a golden test that needs a database is
+#    better run in the service's own CI).
+#
+# The tools come from the docs revision the service pins (docs.sha): spec-check is versioned with the norm it reads.
+# The docs repo is read at that SHA with the deploy key; without the secret the job's own token is used (a public docs
+# repo). For a private docs repository also allow access to its workflows from the organization's repositories
+# (Settings → Actions → Access).
+on:
+  workflow_call:
+    inputs:
+      service-path:
+        description: "Directory of the service in its repository (holds spec-binding.yaml)"
+        type: string
+        default: "."
+      golden:
+        description: "Run `spec-check golden` when the binding declares domains.calc.golden"
+        type: boolean
+        default: false
+      golden-setup:
+        description: "Shell command run in the service directory before the golden test (e.g. pip install -e '.[test]')"
+        type: string
+        default: ""
+      runner:
+        description: "JSON array of runner labels"
+        type: string
+        default: '["ubuntu-latest"]'
+    secrets:
+      docs-ssh-key:
+        description: "Private half of a read-only deploy key of the docs repository"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  spec-check:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    steps:
+      # The directory is named after the repository, as a developer's clone is: a binding without `service:` names
+      # the MAP after it, and the hook and CI must render the same bytes.
+      - uses: actions/checkout@v5
+        with:
+          path: ${{ github.event.repository.name }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Read the binding (docs repo, pinned SHA)
+        id: binding
+        env:
+          SERVICE: ${{ github.event.repository.name }}/${{ inputs.service-path }}
+        run: |
+          pip install --quiet 'PyYAML>=6'
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, re, yaml
+          b = yaml.safe_load(open(os.path.join(os.environ["SERVICE"], "spec-binding.yaml"), encoding="utf-8"))
+          repo, sha = b["docs"]["repo"], str(b["docs"]["sha"])
+          assert re.fullmatch(r"[\w.-]+/[\w.-]+", repo) and re.fullmatch(r"[0-9a-f]{40}", sha), "docs.repo / docs.sha"
+          golden = isinstance(((b.get("domains") or {}).get("calc") or {}).get("golden"), dict)
+          print(f"repo={repo}\nsha={sha}\ngolden={str(golden).lower()}\nservice={os.path.normpath(os.environ['SERVICE'])}")
+          PY
+
+      - name: Check out the docs at the pinned SHA (read-only)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ steps.binding.outputs.repo }}
+          ref: ${{ steps.binding.outputs.sha }}
+          ssh-key: ${{ secrets.docs-ssh-key }}
+          persist-credentials: false
+          path: .spec-docs
+
+      - name: spec-check install (from the pinned docs)
+        run: pip install --quiet ./.spec-docs/tools/spec-check
+
+      - name: spec-check check
+        run: spec-check check --service "${{ steps.binding.outputs.service }}" --docs .spec-docs
+
+      - name: MAP and matrix are fresh (spec-check map --check)
+        if: ${{ !cancelled() }}
+        run: |
+          spec-check map --service "${{ steps.binding.outputs.service }}" --docs .spec-docs --check || {
+            echo "::error::spec/MAP.*.md or spec/matrix.json is stale: run 'spec-check map --write' (or the spec-map pre-commit hook) and commit the result"
+            exit 1
+          }
+
+      - name: Golden test setup
+        if: ${{ !cancelled() && inputs.golden && inputs.golden-setup != '' && steps.binding.outputs.golden == 'true' }}
+        working-directory: ${{ steps.binding.outputs.service }}
+        env:
+          SETUP: ${{ inputs.golden-setup }}
+        run: bash -c "$SETUP"
+
+      - name: spec-check golden
+        if: ${{ !cancelled() && inputs.golden && steps.binding.outputs.golden == 'true' }}
+        run: spec-check golden --service "${{ steps.binding.outputs.service }}" --docs .spec-docs
