@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, rmSync } from 'node
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runTool, reviewWithTools, requirementsIndexSection, fetchedSection, TOOL_DEFS } from './tools.mjs';
+import { runTool, reviewWithTools, requirementsIndexSection, fetchedSection, TOOL_DEFS, extractJsonObject } from './tools.mjs';
 
 let failures = 0;
 const ok = (cond, msg) => { console.log(`${cond ? '✓' : '✗'} ${msg}`); if (!cond) failures++; };
@@ -26,7 +26,12 @@ try {
   spawnSync('git', ['-C', dir, 'add', 'src']);
   const ctx = { requirements: reqs, dir, maxBytes: 4000 };
 
-  ok(TOOL_DEFS.map((t) => t.function.name).join(',') === 'get_requirement,search_requirements,read_file,grep,list_dir', 'TOOL_DEFS: five tools');
+  ok(TOOL_DEFS.map((t) => t.function.name).join(',') === 'get_requirement,search_requirements,read_docs,read_file,grep,list_dir', 'TOOL_DEFS: six tools');
+  const docs = { ...ctx, readDoc: async (p) => (p === 'plans/x.md' ? '# Plan\n**C4** — window' : null) };
+  ok(await runTool('read_docs', { path: '/plans/x.md' }, docs) === '1: # Plan\n2: **C4** — window', 'read_docs: numbered file of the docs repo');
+  ok((await runTool('read_docs', { path: 'plans/none.md' }, docs)).startsWith('no such file in the docs') && (await runTool('read_docs', { path: '../x' }, docs)).startsWith('no such file'), 'read_docs: missing / .. refused');
+  ok(await runTool('read_docs', { path: 'p' }, ctx) === 'no product docs repository for this review', 'read_docs: no docs repo → said so');
+  ok((await runTool('read_docs', { path: 'p' }, { ...ctx, readDoc: async () => { throw new Error('403'); } })).startsWith('cannot read p: 403'), 'read_docs: a forge error is a result, not a throw');
   ok(runTool('get_requirement', { id: 'req-12' }, ctx).includes('numbers by code'), 'get_requirement: by id, case-insensitive');
   ok(runTool('get_requirement', { id: 'REQ-99' }, ctx).startsWith('no active requirement'), 'get_requirement: unknown id');
   ok(runTool('search_requirements', { query: 'calc_form numbers' }, ctx) === 'REQ-12 — Deterministic calculation', 'search_requirements: all words, surfaces included');
@@ -72,6 +77,17 @@ try {
   const prose = [{ content: 'Let me think about it.' }, { content: '{"verdict":"comment"}' }];
   const p = await reviewWithTools({ llm: Object.assign(async () => '', { chat: async () => prose.shift() }), system: 'S', user: 'U', ctx });
   ok(p.content === '{"verdict":"comment"}', 'loop: a prose answer → asked again for the JSON');
+  // An empty JSON-mode answer → one more try without JSON mode.
+  const modes = [];
+  const empty = [{ content: 'thinking out loud' }, { content: '' }, { content: '{"verdict":"approve"}' }];
+  const e = await reviewWithTools({ llm: Object.assign(async () => '', { chat: async (m, o) => { modes.push(o.json); return empty.shift(); } }), system: 'S', user: 'U', ctx });
+  ok(e.content === '{"verdict":"approve"}' && modes.join(',') === 'false,true,false', 'loop: an empty JSON-mode answer → retried (tools offered, tool_choice none)');
+  const seenOpts = [];
+  const dsml = [{ content: 'x' }, { content: '<｜DSML｜ invoke name="read_file">' }, { content: 'Here: {"verdict":"comment","summary":"a } b"} done' }];
+  const d = await reviewWithTools({ llm: Object.assign(async () => '', { chat: async (m, o) => { seenOpts.push(o); return dsml.shift(); } }), system: 'S', user: 'U', ctx });
+  ok(d.content.includes('"verdict":"comment"') && seenOpts[2].toolChoice === 'none' && seenOpts[2].tools, 'loop: tool-call markup instead of JSON → offered tools with tool_choice none');
+  ok(extractJsonObject('{"verdict":"x","s":"he said \\"}\\" ok"}<｜DSML｜ calls>')?.verdict === 'x' && extractJsonObject('no json') === null && extractJsonObject('[1] {bad} {"a":1}')?.a === 1,
+    'extractJsonObject: braces in strings, trailing markup, skips invalid candidates');
   // A client without chat → one plain call.
   const plain = await reviewWithTools({ llm: async (s, u) => `${s}|${u}`, system: 'S', user: 'U', ctx });
   ok(plain.content === 'S|U' && plain.calls === 0, 'loop: no llm.chat → a plain call');

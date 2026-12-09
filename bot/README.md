@@ -360,6 +360,7 @@ disagree. The review result (the `review.pull` log/span) carries `llmVerdict`, `
 | `repo-settings.mjs` / `repo-settings.test.mjs` | parsing repo settings (repo → organization → `config.json`) from GitHub variables or from `bot/settings.json` (Forgejo); the loaders are in the providers; offline tests. |
 | `effective.mjs` | read-only: a table of effective settings across all repos and where each value came from (`doc-sync.yml`, `mode=effective`). |
 | `dryrun.mjs` | local preview of the card block without writing. |
+| `eval.mjs` | review eval: the code reviewer on a set of real PRs with known verdicts, nothing written (see «Review eval»). |
 | `digest.mjs` / `digest-collect.mjs` / `digest-core.mjs` | digest of merged PRs (`digest.yml`): collection by an org-wide search → LLM slices → the archive and the queue in `doc-bot/state` (see "PR digest"). |
 | `digest-notify.mjs` | sending the digest queue to Telegram supergroup topics (a job on `ubuntu-latest`). |
 | `digest-{ecosystem,tasks,marketing,qa}-prompt.md` / `digest.test.mjs` | slice prompts / offline digest tests. |
@@ -640,13 +641,18 @@ the span where it happened. Every `console.*` line goes to Loki with the `trace_
   shows up, the budget has drifted from the ingress limit (LiteLLM's `proxy-body-size`): consider adding `413` to the rule.
 - **Reviewer tools** (`review.tools`, `tools.mjs`; code review). The reviewer may call functions before it answers:
   `get_requirement(id)` and `search_requirements(query)` over every active requirement of the product (not only those
-  in the prompt), `read_file(path, lines)`, `grep(text, path)` and `list_dir(path)` over a clone of the PR head (no
+  in the prompt), `read_docs(path)` over the product docs repo (the plan a PR implements), `read_file(path, lines)`, `grep(text, path)` and `list_dir(path)` over a clone of the PR head (no
   escape from it). The prompt carries the requirements that fit `review.requirements.maxBytes` in full and an INDEX
   (`id — title`) of the rest, so none is out of reach. A bounded loop: at most `maxRounds` (6) tool rounds and
   `maxTotalBytes` (120000, never past `maxPromptBytes`) of results, each cut at `maxResultBytes` (16000); then the
   answer is asked for in JSON mode. The skeptic (verify) gets what the reviewer fetched, so a finding grounded on a
   fetched requirement is judged on the same text. Needs an OpenAI-compatible `tools` API behind the LLM gateway; a
   client without it, or `enabled: false`, → one plain call as before. Span attribute `review.tool_calls`.
+- **Deferred by plan** (`applyDeferred`). A requirement the plan a PR implements EXPLICITLY leaves to a later slice is
+  not a blocker in this PR: the reviewer marks the comment `"deferred": "<plan path> § <slice>"` (quoting the plan
+  line), the bot posts it as a 🗓️ note with severity minor, and a `request_changes` that rested only on such comments
+  becomes `approve` (`comment` if a human question remains). Without that line in the plan a violated requirement is a
+  finding as usual.
 - **Review in parts** (`review.parts`, `chunks.mjs`). A code PR whose diff is over `maxDiffChars` is split into parts
   of at most that size — files in path order, a file over the limit on hunk boundaries — up to `review.parts.max` (6)
   parts. Each part is a request of its own (the same rules, requirements and norm; the bodies of its own changed files;
@@ -721,6 +727,25 @@ if it is missing), and saves the state to `stateRepo@doc-bot/state`.
 GH_TOKEN=… LLM_BASE_URL=… LLM_MODEL=… LLM_API_KEY=… \
   node bot/dryrun.mjs <repo> [baseline | baseSha] [headSha]
 ```
+
+### Review eval
+
+`eval.mjs` runs the code reviewer on real PRs whose right verdict is known and scores it — the way to measure a
+change to the reviewer before it ships. Nothing is written: every forge call off a read list is recorded, not made,
+and the PR's earlier reviews and comments are hidden (they would leak the verdict); a closed or draft PR is reviewed
+as if open, so the cases are closed draft PRs with a seeded defect (the live bot skips drafts) and merged PRs.
+
+```bash
+GH_TOKEN=… BOT_CONFIG_LOCAL=<fork>/bot/config.local.json LLM_BASE_URL=… LLM_API_KEY=… REVIEW_LLM_MODEL=… \
+  node bot/eval.mjs --cases <fork>/eval/review-cases.json --out after.json
+# the same cases without the change being measured:
+  node bot/eval.mjs --cases … --set review.tools.enabled=false --set review.parts.enabled=false --out before.json
+```
+
+A case: `{ "id", "repo", "pr", "expect": "request_changes" | "approve", "mention": [...], "forbid": [...], "note" }` —
+`mention` strings must all occur in what the bot would post. The summary line: `caught`/`defects` (seeded defects
+blocked), `falseBlocks`/`clean` (clean PRs blocked), `errors`, `seconds`. Cases are product data: they live in the
+fork, next to its requirements.
 `baseline` — a preview of the initial full card. Prints the card block + flags, writes nothing.
 
 ## Idempotency / loops

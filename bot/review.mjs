@@ -48,7 +48,7 @@ import { span } from './telemetry.mjs';
 import { planParts, seenFiles, partDiffText, partSection, mergePartReviews, buildSynthesisUserMessage, mapLimit } from './chunks.mjs';
 import { parseUnifiedDiff } from './forge/forgejo.mjs';
 import { diffCommits, openRepoClone } from './clone.mjs';
-import { reviewWithTools, requirementsIndexSection, fetchedSection, TOOLS_NOTE } from './tools.mjs';
+import { reviewWithTools, requirementsIndexSection, fetchedSection, TOOLS_NOTE, extractJsonObject } from './tools.mjs';
 import { planGate, parseAcTable, acCoverage, planRefOf, scanAcTags } from './ac.mjs';
 import { loadBinding, loadNormSlice, touchedCandidates, renderNormSection, sliceRecords, loadSurfaceMap, BINDING_FILE } from './norm.mjs';
 import { t, fillPrompt, verdictLines, VERDICT_PREFIX } from './i18n.mjs';
@@ -307,6 +307,42 @@ export function escalateFindings(parsed, { minConfidence = 80, isPlan = false } 
   return { ...parsed, verdict: 'request_changes', ambiguous: false, escalated: true, summary: setVerdictLine(parsed.summary, 'request_changes', note) };
 }
 
+// read_docs: a file of the product docs repo (requirements + plans) at its default branch, or null. The repo is
+// rc.requirementsRepo (else review.requirements.repo); the token is the installation's for that repo. Lazy.
+export function docsRepoReader({ forge, token, cfg, rc }) {
+  const repo = rc?.requirementsRepo || cfg.review?.requirements?.repo;
+  if (!repo) return null;
+  let ctx = null;
+  return async (path) => {
+    ctx ??= (async () => {
+      const t = await forge.tokenFor(repo).catch(() => token);
+      return { t, ref: await forge.defaultBranch(t, repo) };
+    })();
+    const { t, ref } = await ctx;
+    return forge.fileContent(t, repo, path, ref);
+  };
+}
+
+// Deferred by plan: a requirement gap the PR's plan explicitly leaves to a LATER slice is a note, not a block (owner's
+// decision 09.12.2026). The reviewer marks such a comment `deferred: "<plan path § slice>"`; here it becomes
+// non-blocking (severity minor, a prefix naming the plan), and a request_changes that rested only on such comments
+// is lifted — to approve, or to comment when a human question remains. Code review only. Pure.
+export function applyDeferred(parsed, { minConfidence = 80, isPlan = false } = {}) {
+  if (isPlan || !parsed) return parsed;
+  let count = 0;
+  const comments = (parsed.comments || []).map((c) => {
+    const ref = typeof c?.deferred === 'string' ? c.deferred.trim() : '';
+    if (!ref) return c;
+    count += 1;
+    return { ...c, severity: 'minor', deferred: ref, body: `${t('review.deferredByPlan', { ref })}\n\n${c.body || ''}` };
+  });
+  if (!count) return parsed;
+  const out = { ...parsed, comments, deferred: count };
+  if (effectiveVerdict(parsed) !== 'request_changes' || hasFindings(out, { minConfidence, isPlan })) return out;
+  const verdict = String(parsed.needs_human_reason || '').trim() ? 'comment' : 'approve';
+  return { ...out, verdict, ambiguous: verdict === 'comment', summary: setVerdictLine(parsed.summary, verdict, t('review.deferredLifted', { count })) };
+}
+
 // Strip a leaked <think> block / ```json fence (reasoning backends, DeepSeek) and JSON.parse; null on failure.
 function parseLooseJson(content) {
   const cleaned = String(content ?? '')
@@ -319,7 +355,8 @@ function parseLooseJson(content) {
     const p = JSON.parse(cleaned);
     return p && typeof p === 'object' ? p : null;
   } catch {
-    return null;
+    // Prose around the object, or tool-call markup after it: the first balanced JSON object.
+    return extractJsonObject(cleaned);
   }
 }
 
@@ -590,8 +627,14 @@ export function renderRequirementsSection(requirements) {
     used += size;
   }
   const omitted = items.length - blocks.length;
-  return `${head}${blocks.join('\n')}${omitted ? `\n[truncated: ${omitted} requirements omitted]` : ''}`.trimEnd();
+  return `${head}${blocks.join('\n')}${omitted ? `\n[truncated: ${omitted} requirements omitted]` : ''}`.trimEnd() + DEFERRED_RULE;
 }
+
+// How the reviewer reports a requirement the plan leaves to a later slice (applyDeferred).
+export const DEFERRED_RULE = '\n\nIf the plan this PR implements EXPLICITLY assigns what a requirement asks for to a LATER slice or PR, ' +
+  'the gap is not a blocker here: report it as an inline comment with "deferred": "<plan path> § <slice>" (quote the plan ' +
+  'line in the body; read the plan with read_docs when you have the tools). The bot posts it as a note and does not ' +
+  'block the PR for it. Without such an explicit line in the plan, a violated requirement is a finding as usual.';
 
 // Span attribute review.requirements: undefined (off) | error | none | <count>. Pure.
 // How many active requirements did not fit review.requirements.maxBytes (renderRequirementsSection's cut). Pure.
@@ -1039,7 +1082,7 @@ async function baseMergeApprove({ forge, token, cfg, rc, full, prNumber, headSha
 }
 
 // One span per reviewed PR; the result (skip reason / verdict) lands on it, so a trace answers "why no review".
-function reviewOnePull(args) {
+export function reviewOnePull(args) {
   const attrs = { 'github.repo': args.full, 'github.pr': args.prNumber, 'git.sha': args.headSha, 'review.force': !!args.force };
   return span('review.pull', attrs, async (s) => {
     const out = await reviewOnePullSpanned(args).catch((e) => llmUnavailable(e, args));
@@ -1377,6 +1420,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
     const toolCtx = {
       requirements: requirements?.all ? selectActiveRequirements(requirements.all, { product: rc.product }) : (requirements?.items || []),
       dir: workdir?.dir || null, maxBytes: toolCfg.maxResultBytes ?? 16000,
+      readDoc: docsRepoReader({ forge, token, cfg, rc }),
     };
     const toolBudget = Math.max(0, Math.min(toolCfg.maxTotalBytes ?? 120000, rc.maxPromptBytes - bytes));
     let toolCalls = 0;
@@ -1395,7 +1439,7 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
         const preview = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || '<empty>';
         throw new Error(`LLM returned non-JSON for ${full}#${prNumber} @ ${headSha} — retrying (preview: ${preview})`);
       }
-      const escalated = escalateFindings(parsed0, findingOpts);
+      const escalated = escalateFindings(applyDeferred(parsed0, findingOpts), findingOpts);
       const verified = await span('review.verify', () => verifyBlockingFindings({ llm: verifyLlm, cfg, parsed: escalated, material: material + fetchedSection(fetched) }));
       return { parsed0, escalated, verified };
     };

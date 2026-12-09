@@ -13,7 +13,7 @@ import {
   heuristicPlanDocs, reReviewSection, priorThreadSection,
   parseVerifyJson, applyVerifyResult, commandGateDecision,
   resolveContractSource, contractConfigured, checkContract, loadReviewContract, handleReviewGate, syncApproveBody,
-  VERDICT_LINE, setVerdictLine, effectiveVerdict, isFinding, escalateFindings,
+  VERDICT_LINE, setVerdictLine, effectiveVerdict, isFinding, escalateFindings, applyDeferred, DEFERRED_RULE,
   parseHumanVerifyJson, applyHumanVerifyResult, verifyHumanCall, formatPriorThread,
   handleReviewCommand, LLM_UNAVAILABLE_MARKER, llmUnavailableBody, llmUnavailableNoted, llmFailureIsFinal,
   fitReviewPrompt, promptBytes, diffOmittedFiles, coverageNote, promptTooLargeBody, PROMPT_TOO_LARGE_MARKER,
@@ -475,6 +475,26 @@ const APPROVE_LINE = 'Verdict: no changes required.';
   ok(isFinding(major, { minConfidence: 80 }) && isFinding({ ...major, severity: 'blocker' }, { minConfidence: 80 }), 'isFinding: blocker/major ≥ threshold is a finding');
   ok(!isFinding({ ...major, severity: 'minor' }, { minConfidence: 80 }) && !isFinding({ ...major, confidence: 50 }, { minConfidence: 80 }) && !isFinding({ ...major, line: undefined }, { minConfidence: 80 }), 'isFinding: minor / below threshold / unanchored is not');
   ok(isFinding({ path: 'plans/x.md', line: 4, confidence: 85, body: 'b' }, { minConfidence: 80, isPlan: true }), 'isFinding: plan comment without severity counts');
+}
+
+// (1b) Deferred by plan → a note, never a block
+{
+  const RC = (comments, extra = {}) => ({ verdict: 'request_changes', summary: `Gap.\n\n${VERDICT_LINE.request_changes}`, comments, ...extra });
+  const gap = { path: 'src/notify-pass.ts', line: 106, severity: 'major', confidence: 95, body: 'REQ-9033: no business window', deferred: 'plans/notify.md § C4' };
+  const bug = { path: 'src/a.ts', line: 3, severity: 'major', confidence: 95, body: 'race' };
+  const a = applyDeferred(RC([gap]));
+  ok(a.verdict === 'approve' && a.comments[0].severity === 'minor' && a.comments[0].body.includes('plans/notify.md § C4') && a.comments[0].body.includes('REQ-9033') && a.deferred === 1,
+    'applyDeferred: only deferred gaps → approve, the gap stays as a note naming the plan');
+  ok(a.summary.endsWith(VERDICT_LINE.approve) && a.summary.includes('🗓️'), 'applyDeferred: verdict line rewritten, the lift is said');
+  const b = applyDeferred(RC([gap, bug]));
+  ok(b.verdict === 'request_changes' && b.comments[1].severity === 'major', 'applyDeferred: a real finding still blocks');
+  const h = applyDeferred(RC([gap], { needs_human_reason: 'Which window?' }));
+  ok(h.verdict === 'comment' && h.ambiguous === true, 'applyDeferred: a human question left → comment');
+  ok(applyDeferred(RC([{ ...gap, deferred: '  ' }])).verdict === 'request_changes', 'applyDeferred: an empty deferred is no deferral');
+  const plain = RC([bug]);
+  ok(applyDeferred(plain) === plain && applyDeferred(RC([gap]), { isPlan: true }).verdict === 'request_changes', 'applyDeferred: nothing deferred / plan review → untouched');
+  const sec = renderRequirementsSection({ source: 'x', items: [{ id: 'REQ-1', title: 'T', body: 'MUST' }] });
+  ok(sec.includes(DEFERRED_RULE.trim().slice(0, 40)) && DEFERRED_RULE.includes('"deferred"'), 'the requirements section tells the reviewer how to mark a deferred gap');
 }
 
 // (2) Finding ⇒ request_changes (deterministic)
@@ -989,7 +1009,7 @@ const cleanMerge = (over = {}) => ({
   ok(renderRequirementsSection(null) === '' && renderRequirementsSection({ error: 'boom' }) === '', 'renderRequirementsSection: off / load error → no section');
   const one = Buffer.byteLength(`### REQ-30 — Title REQ-30 (Billing & limits)\n${sel[0].body}\n`);
   const cut = renderRequirementsSection({ ...src, maxBytes: one + 10 });
-  ok(cut.includes('REQ-30') && !cut.includes('REQ-10') && cut.endsWith('[truncated: 2 requirements omitted]'), 'renderRequirementsSection: cut at maxBytes on a whole requirement + omitted count');
+  ok(cut.includes('REQ-30') && !cut.includes('REQ-10') && cut.includes('[truncated: 2 requirements omitted]') && cut.endsWith(DEFERRED_RULE), 'renderRequirementsSection: cut at maxBytes on a whole requirement + omitted count');
   ok(requirementsAttr(null) === undefined && requirementsAttr({ error: 'x' }) === 'error' && requirementsAttr({ items: [] }) === 'none' && requirementsAttr(src) === '3', 'requirementsAttr: off / error / none / count');
 
   const base = { full: 'acme/x', prNumber: 7, baseRef: 'main', headSha: 'h', reviewMd: 'RULES', diffText: 'DIFF' };
