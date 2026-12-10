@@ -17,7 +17,7 @@ startup-docs                    the method template (this repository)
 - **Company docs** are a fork of the template. They add their own delta version on top of the canon (for
   example, `v1.1/` with the specifics of their contours), platform plans, `requirements/all/` and the bot
   configuration.
-- **Product docs** are a fork of the company docs. They write only `plans/`, `requirements/<product>/`,
+- **Product docs** are a fork of the company docs. They write only `.startup/`, `plans/`, `requirements/<product>/`,
   `spec/<product>/` and, if needed, `products/<product>/`. A product fork does not edit `ecosystem/` or `bot/`: those come
   down by sync.
 
@@ -63,12 +63,17 @@ startup-docs                    the method template (this repository)
      configuration and does not patch `bot/`;
    - the **`REVIEW.md` overlay** — repository-specific refinements on top of the base text;
    - its **glossary tables** in `i18n/glossary.md` (platform terms, product names, domain terms).
-3. **Register the fork in the skills.** In the company's fork of the skills repository, put the fork's
-   `owner/name` into `notion-itsm.md` § Scope: `docs repo` for this docs fork, and `platform docs repo`
-   for the company-level docs. The skills read plans, requirements and `ecosystem/` from there.
+3. **Link the fork to Notion — `.startup/`.** The skills of the method (`startup-skills` and its forks) read the
+   product's map of Notion databases and its § Scope (`docs repo`, `platform docs repo`, product label…) from
+   `.startup/notion-itsm.md` of the docs repository; every product folder links its `.startup` to this clone. Do
+   not write it by hand: run `/startup:setup` (the base plugin of the skills) in the product's folder — it creates
+   the docs fork itself when there is none, or, given this fork, maps the Notion template into its `.startup/` and
+   opens a PR. Changes of the map are PRs, like any other file. A company docs fork that serves no product of its
+   own needs no `.startup/`.
 4. **Product docs forks** follow the same steps, forking the company docs fork instead of the template
-   (`upstream` = the company docs). They fill only `plans/`, `requirements/<product>/`, `spec/<product>/` and, if needed,
-   `products/<product>/`, and register themselves as `docs repo` in the product's scope of the skills.
+   (`upstream` = the company docs). They fill only `.startup/`, `plans/`, `requirements/<product>/`, `spec/<product>/` and, if needed,
+   `products/<product>/`; their `.startup/notion-itsm.md` (step 3) names them as `docs repo` and the company docs as
+   `platform docs repo`.
 
 ## 2. Sync with upstream
 
