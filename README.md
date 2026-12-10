@@ -20,7 +20,7 @@ live in forks.
 | [`tools/`](tools/) | `spec-check`: checks norm records (`norm`), a service against the norm of its pinned docs revision (`check`, `matrix`, `map`, `impact`), and the `spec-map` pre-commit hook that keeps a service's MAP and matrix in its repository (`hook`), a plan's acceptance criteria against the tags in its repositories (`ac`) | upstream |
 | [`i18n/`](i18n/) | Translation glossary rules | a fork adds its own terms |
 | [`bot/`](bot/) | Doc bot: component cards, PR and plan review, digest | upstream |
-| `.startup/` | The product's map of Notion databases and its scope for the skills (`notion-itsm.md`, optional `extensions.md`, `components.md`); not in the template | product forks, written by `/startup:setup` |
+| `.startup/` | The product's map of Notion databases and its scope for the skills (`notion-itsm.md`, optional `extensions.md`, `components.md`); not in the template | product forks, written by `/<base>:setup` (`setup` of the base plugin) |
 | [`REVIEW.md`](REVIEW.md) | Review overlay for the documentation repository | a fork refines it |
 
 The template does not create `products/<product>/`: a company or product fork adds it when a product
