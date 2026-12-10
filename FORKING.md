@@ -66,7 +66,7 @@ startup-docs                    the method template (this repository)
 3. **Link the fork to Notion — `.startup/`.** The skills of the method (`startup-skills` and its forks) read the
    product's map of Notion databases and its § Scope (`docs repo`, `platform docs repo`, product label…) from
    `.startup/notion-itsm.md` of the docs repository; every product folder links its `.startup` to this clone. Do
-   not write it by hand: run `/startup:setup` (the base plugin of the skills) in the product's folder — it creates
+   not write it by hand: run `/<base>:setup` (`setup` of the installed base plugin: `startup` in the template, a fork names its own) in the product's folder — it creates
    the docs fork itself when there is none, or, given this fork, maps the Notion template into its `.startup/` and
    opens a PR. Changes of the map are PRs, like any other file. A company docs fork that serves no product of its
    own needs no `.startup/`.
