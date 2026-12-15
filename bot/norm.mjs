@@ -12,6 +12,7 @@
 // with the record ids of the docs revision, so a stray `@lru_cache("x")` costs nothing. Pure functions, except
 // loadNormSlice (GitHub I/O).
 
+import { Composer, LineCounter, Parser } from 'yaml';
 import { fileContent } from './forge/github.mjs';
 
 // --- Patterns (mirrored in tools/spec-check/spec_check/labels.py — keep them byte-identical) ---
@@ -193,13 +194,56 @@ export function bindingKeys(fileText, lineNumbers) {
   return out;
 }
 
+// Visit concrete syntax tokens, including comments in a block scalar header. Scalar values are opaque.
+function* yamlComments(node) {
+  if (!node || typeof node !== 'object') return;
+  if (node.type === 'comment') {
+    yield node;
+    return;
+  }
+  for (const child of Object.values(node)) yield* yamlComments(child);
+}
+
+export function yamlTagLines(text) {
+  const lineCounter = new LineCounter();
+  const tokens = [...new Parser(lineCounter.addNewLine).parse(text)];
+  const composer = new Composer({ uniqueKeys: false, prettyErrors: false });
+  const docs = [...composer.compose(tokens)];
+  const error = docs.flatMap((doc) => doc.errors)[0] ?? composer.streamInfo().errors[0];
+  if (error) {
+    const { line } = lineCounter.linePos(error.pos[0]);
+    throw new Error(`line ${Math.max(1, line)}: cannot scan YAML labels (${error.code})`);
+  }
+  return [...yamlComments(tokens)].flatMap((comment) =>
+    specTagsIn(comment.source).map(([domain, id]) => [lineCounter.linePos(comment.offset).line, domain, id]));
+}
+
+function diffYamlIds(file, lines, readText, diagnostics) {
+  if (!lines.some(({ text }) => specTagsIn(text).length)) return [];
+  const text = readText(file.filename);
+  if (text == null) {
+    diagnostics.push(`${file.filename}: cannot scan YAML labels without the head file`);
+    return [];
+  }
+  const included = new Set(lines.map(({ n }) => n));
+  try {
+    return yamlTagLines(text).filter(([n]) => included.has(n)).map(([, , id]) => id);
+  } catch (error) {
+    diagnostics.push(`${file.filename}: ${error.message}`);
+    return [];
+  }
+}
+
 // files: the PR's files ({filename, patch, status}); readText(path) → head text or null (a checkout). → Set of ids. Pure.
-export function touchedCandidates({ files, readText = () => null }) {
+export function touchedCandidates({ files, readText = () => null, diagnostics = [] }) {
   const ids = new Set();
   for (const f of files || []) {
     if (f.status === 'removed' || GENERATED.test(f.filename)) continue;
     const lines = hunkLines(f.patch);
-    for (const id of candidateIds(lines.map((l) => l.text).join('\n'))) ids.add(id);
+    const yaml = /\.ya?ml$/.test(f.filename);
+    const candidates = yaml ? diffYamlIds(f, lines, readText, diagnostics) : candidateIds(lines.map((l) => l.text).join('\n'));
+    for (const id of candidates) ids.add(id);
+    if (yaml && f.filename !== BINDING_FILE) continue;
     const changed = lines.filter((l) => l.added).map((l) => l.n);
     if (!changed.length) continue;
     const text = readText(f.filename);
@@ -260,11 +304,12 @@ export function renderNormSection(norm) {
   const head = '\n\n--- NORM (touched records) ---\n';
   if (norm.error) return `${head}(unavailable: ${norm.error})`;
   const b = norm.binding;
+  const warnings = (norm.diagnostics || []).map((msg) => `\n[YAML labels unavailable: ${msg}]`).join('');
   const intro = `Norm records this PR touches, from ${b.docsRepo}@${b.docsSha.slice(0, 12)} (the docs revision pinned in ${BINDING_FILE}), ` +
     'product ' + b.product + '. A record is the norm: code that contradicts an active definition is wrong, not the record (see the norm lens).';
-  if (!norm.items.length) return `${head}${intro}\n(no record of ${b.domains.join(', ')} is labelled in the changed code)`;
+  if (!norm.items.length) return `${head}${intro}${warnings}\n(no record of ${b.domains.join(', ')} is labelled in the changed code)`;
   const blocks = norm.items.map((r) => `### ${b.product}/${r.domain}/${r.id} (${r.kind}, ${r.why})\n${r.text}`);
-  return `${head}${intro}\n\n${blocks.join('\n\n')}${norm.omitted ? `\n[truncated: ${norm.omitted} records omitted]` : ''}`;
+  return `${head}${intro}${warnings}\n\n${blocks.join('\n\n')}${norm.omitted ? `\n[truncated: ${norm.omitted} records omitted]` : ''}`;
 }
 
 // --- I/O ---

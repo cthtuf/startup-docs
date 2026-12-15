@@ -71,6 +71,31 @@ const touched = touchedCandidates({ files, readText: (p) => ({ 'app/bill.py': CO
 ok(['net', 'total'].every((x) => touched.has(x)) && !touched.has('old') && !touched.has('rate'), 'touchedCandidates: enclosing label, comment tag, binding key; removed files ignored');
 ok(touchedCandidates({ files: [files[1]] }).has('total'), 'touchedCandidates: without a checkout the hunks still count');
 
+// ac: fix-platform-spec-check-yaml#AC-2 — shared inputs exercise the same comment boundary in the CLI.
+{
+  const fixture = new URL('../tools/spec-check/tests/fixtures/yaml-labels.json', import.meta.url);
+  const samples = JSON.parse(readFileSync(fixture, 'utf8'));
+  ok(eq(N.yamlTagLines(samples.data), []), 'YAML data, quoted strings and block scalar content are ignored');
+  ok(eq(N.yamlTagLines(samples.comments + samples.data), samples.tags), 'YAML comment tags retain their original line numbers');
+  for (const filename of ['app/evidence.yml', 'tests/evidence.yaml']) {
+    const diagnostics = [];
+    const file = { filename, status: 'modified', patch: '@@ -4 +4 @@\n-old\n+  # spec: calc/block\n' };
+    const readText = () => samples.comments + samples.data;
+    ok(touchedCandidates({ files: [file], readText, diagnostics }).size === 0 && !diagnostics.length,
+      `YAML ${filename}: an added block scalar line is not a tag without its full context`);
+    ok(touchedCandidates({ files: [file], diagnostics }).size === 0 && diagnostics[0]?.includes(filename),
+      `YAML ${filename}: a patch without its head file reports that labels are unavailable`);
+    const real = { ...file, patch: '@@ -2 +2 @@\n-old\n+tail: [1, 2] # spec: calc/rate, calc/net\n' };
+    ok(eq([...touchedCandidates({ files: [real], readText })], ['rate', 'net']),
+      `YAML ${filename}: the full source supplies valid comment candidates in the hunk`);
+    diagnostics.length = 0;
+    ok(touchedCandidates({ files: [real], readText: () => samples.incomplete, diagnostics }).size === 0 &&
+      diagnostics[0]?.includes('cannot scan YAML labels'), `YAML ${filename}: incomplete source is reported`);
+    ok(renderNormSection({ binding: parseBinding(BINDING), items: [], diagnostics }).includes(diagnostics[0]),
+      'the review prompt discloses missing YAML labels');
+  }
+}
+
 // --- Records and the slice ---
 const QTY = '# Quantities\n\n- id: rate\n  name: Rate\n  definition: >-\n    The rate.\n  principles: [P1]\n  status: active\n\n- id: net\n  name: Net\n  principles:\n    - P1\n    - P2\n  status: active\n';
 const sliced = sliceRecords(QTY);

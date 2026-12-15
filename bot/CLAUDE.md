@@ -5,7 +5,7 @@ re-learn the code every session**. Depth and operations are in [`README.md`](./R
 
 ## What it is
 
-An event-driven bot for GitHub or Forgejo (Node.js, ESM, **zero-dep** — only `node:*` plus `git`/LLM over HTTP). The forge is
+An event-driven bot for GitHub or Forgejo (Node.js, ESM, `node:*`, the `yaml` parser, and `git`/LLM over HTTP). The forge is
 chosen by `FORGE=github|forgejo` (unset — GitHub); the differences live only in the `forge/` providers (README → "Forge providers").
 Three functions:
 

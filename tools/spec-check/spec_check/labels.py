@@ -20,6 +20,8 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 from .ac import SKIP_DIRS
 
 # --- Patterns (mirrored in bot/norm.mjs — keep them byte-identical) ---
@@ -100,6 +102,7 @@ class Mark:
     kind: str = "definition"
     xfail: str | None = None
     domain: str | None = None
+    line: int | None = None  # source line of a YAML comment tag
 
     @property
     def ref(self) -> str:
@@ -268,8 +271,48 @@ def _text(path: Path) -> str | None:
     return None if b"\0" in data else data.decode("utf-8", errors="replace")
 
 
-def _tag_lines(text: str) -> Iterator[tuple[int, str, str]]:
-    for n, line in enumerate(text.splitlines(), 1):
+class YamlLabelError(ValueError):
+    """A YAML source cannot safely be searched for label comments."""
+
+
+def is_yaml(path: str) -> bool:
+    return path.endswith((".yaml", ".yml"))
+
+
+_YAML_BREAK = re.compile(r"\r\n|[\r\n\x85\u2028\u2029]")
+
+
+def _yaml_comments(text: str, path: str) -> Iterator[tuple[int, str]]:
+    """Comments live between scanner tokens, plus the header of a block scalar token."""
+    if not SPEC_TAG.search(text):
+        return
+    try:
+        # Validate syntax without constructing values or resolving aliases.
+        for _ in yaml.parse(text):
+            pass
+        tokens = list(yaml.scan(text))
+    except yaml.MarkedYAMLError as exc:
+        line = exc.problem_mark.line + 1 if exc.problem_mark else 1
+        raise YamlLabelError(f"{path}:{line}: cannot scan YAML labels: {exc.problem}") from exc
+    except yaml.YAMLError as exc:
+        raise YamlLabelError(f"{path}: cannot scan YAML labels: {exc}") from exc
+
+    end, end_line = 0, 1
+    for token in tokens:
+        start = token.start_mark
+        for n, row in enumerate(_YAML_BREAK.split(text[end:start.index]), end_line):
+            if "#" in row:
+                yield n, row[row.index("#"):]
+        if isinstance(token, yaml.tokens.ScalarToken) and token.style in ("|", ">"):
+            header = _YAML_BREAK.split(text[start.index:token.end_mark.index], maxsplit=1)[0]
+            if "#" in header:
+                yield start.line + 1, header[header.index("#"):]
+        end, end_line = token.end_mark.index, token.end_mark.line + 1
+
+
+def tag_lines(text: str, path: str) -> Iterator[tuple[int, str, str]]:
+    lines = _yaml_comments(text, path) if is_yaml(path) else enumerate(text.splitlines(), 1)
+    for n, line in lines:
         for domain, rid in spec_tags_in(line):
             yield n, domain, rid
 
@@ -288,7 +331,7 @@ def scan(root: Path, code: Iterable[str], tests: Iterable[str], decorators: Iter
             continue
         if rel.endswith(".py"):
             labels += [lab for fn in functions(root, rel, dec) for lab in fn.labels]
-        labels += [Label("spec", rid, rel, None, n, (), domain) for n, domain, rid in _tag_lines(text)]
+        labels += [Label("spec", rid, rel, None, n, (), domain) for n, domain, rid in tag_lines(text, rel)]
     for rel in sorted(test_files):
         if is_generated(rel):
             continue
@@ -297,5 +340,5 @@ def scan(root: Path, code: Iterable[str], tests: Iterable[str], decorators: Iter
             continue
         if rel.endswith(".py") and (tree := parse(root / rel)) is not None:
             marks += list(marks_in(tree, rel, mk))
-        marks += [Mark("spec", rid, rel, None, "definition", None, domain) for _, domain, rid in _tag_lines(text)]
+        marks += [Mark("spec", rid, rel, None, domain=domain, line=n if is_yaml(rel) else None) for n, domain, rid in tag_lines(text, rel)]
     return Scan(labels, marks)

@@ -851,3 +851,22 @@ def test_hook_relevant_paths() -> None:
     assert relevant("app/x.py", code, tests, []) and relevant("tests/t.py", code, tests, [])
     assert relevant("spec-binding.yaml", code, tests, []) and relevant("spec/matrix.json", code, tests, [])
     assert relevant("conf/rates.yaml", code, tests, ["conf/"]) and not relevant("application.py", code, tests, [])
+
+
+def test_yaml_tags_keep_declared_records_and_impact_uses_full_file(tmp_path: Path) -> None:
+    # ac: fix-platform-spec-check-yaml#AC-2
+    text = (Path(__file__).parent / "fixtures/yaml-labels.json").read_text(encoding="utf-8")
+    samples = json.loads(text)
+    contents = samples["data"] + "literal: |-\n  # spec: calc/net\nlimit: 1 # spec: calc/rate\n"
+    file = "app/thresholds.yaml"
+    svc, docs = setup(tmp_path, **{file: contents, "tests/thresholds.yml": "test: ok # spec: calc/rate\n"})
+    service, findings, errors = open_service(svc, docs)
+    assert service is not None and not findings and not errors
+    ctx = service.contexts[0]
+    assert any(label.path == file for label in ctx.labels_of("rate"))
+    assert not any(label.path == file for label in ctx.labels_of("net"))
+    assert [mark.line for mark in ctx.marks_of("rate") if mark.path == "tests/thresholds.yml"] == [1]
+    n = len(contents.splitlines())
+    found = impact.impact(service, {file: {n - 1, n}})
+    assert found.touched == {"calc": {"rate": [f"{file}:{n}"]}}
+    assert found.unlabeled_lines == [f"{file}:{n - 1}"]

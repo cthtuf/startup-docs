@@ -88,7 +88,10 @@ def open_service(service_root: Path, docs_root: Path, *, name: str | None = None
     plugins = {d: PLUGINS.get(d) for d in binding.domains}
     decorators = {n for p in plugins.values() if p for n in p.DECORATORS}
     markers = {n for p in plugins.values() if p for n in p.MARKERS}
-    scan = lab.scan(service_root, binding.code, binding.tests, decorators, markers)
+    try:
+        scan = lab.scan(service_root, binding.code, binding.tests, decorators, markers)
+    except lab.YamlLabelError as exc:
+        return None, findings, [*errors, str(exc)]
     for dom, block in binding.domains.items():
         plugin = plugins[dom]
         if plugin is None:
