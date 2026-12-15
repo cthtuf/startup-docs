@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import pytest
 import yaml
 
-from spec_check import surfaces
+from spec_check import labels, surfaces
+from spec_check.cli import main
 from spec_check.load import Docs
 from spec_check.service import open_service
 
@@ -121,3 +124,39 @@ def test_platform_binding_must_bind_surfaces_and_half_bindings_are_errors(tmp_pa
                             "paths": {"code": ["src"], "tests": ["tests"]}, "surfaces": {"chat": ["src/chat/"]}})
     b, findings = load_binding(svc)
     assert b is None and any("platform binding has no product" in str(f) for f in findings)
+
+
+YAML_LABELS = json.loads((Path(__file__).parent / "fixtures/yaml-labels.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("folder", ["src/chat", "tests"])
+@pytest.mark.parametrize("extension", ["yaml", "yml"])
+def test_platform_check_only_reads_yaml_comments(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], folder: str, extension: str
+) -> None:
+    # ac: fix-platform-spec-check-yaml#AC-1, fix-platform-spec-check-yaml#AC-2
+    docs, svc = tmp_path / "docs", tmp_path / "svc"
+    make_docs(docs, **{"spec/all/surfaces.yaml": PLATFORM})
+    _platform_service(svc, {"service": "chat-backend", "paths": {"code": ["src"], "tests": ["tests"]},
+                            "surfaces": {"chat": ["src/chat/"], "widget": ["src/notify/**"]}})
+    path = svc / folder / f"labels.{extension}"
+    args = ["check", "--service", str(svc), "--docs", str(docs)]
+
+    path.write_text(YAML_LABELS["data"], encoding="utf-8")
+    assert main(args) == 0, capsys.readouterr()
+    path.write_text(YAML_LABELS["comments"] + YAML_LABELS["data"], encoding="utf-8")
+
+    scan = labels.scan(svc, ["src"], ["tests"], [], [])
+    tags = scan.marks if folder == "tests" else scan.labels
+    assert [[tag.line, tag.domain, tag.id] for tag in tags] == YAML_LABELS["tags"]
+    assert main(args) == 1
+    output = capsys.readouterr().out
+    assert "binding has no domain 'calc'" in output
+    assert "plugins" not in output
+
+    path.write_text(YAML_LABELS["incomplete"], encoding="utf-8")
+    assert main(args) == 2
+    output = capsys.readouterr()
+    assert f"{folder}/labels.{extension}:" in output.err
+    assert "cannot scan YAML labels" in output.err
+    assert "ambiguous" not in output.out

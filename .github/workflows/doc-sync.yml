@@ -36,6 +36,8 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: '20'
+      - name: Install the bot dependencies
+        run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
 
       # One GitHub App, two consumers: the webhook bot and this reconcile. The installation token of the
       # repo owner's organization can read the tracked repos and write the docs repo.

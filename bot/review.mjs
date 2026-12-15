@@ -1362,11 +1362,11 @@ async function reviewOnePullSpanned({ forge, token, llm, verifyLlm, cfg, rc, ful
         partPlan = planParts(reviewFiles, { maxChars: cfg.maxDiffChars, maxParts: pc.enabled === false ? 1 : (pc.max ?? 6), skip: ignored });
         const parts = partPlan.parts.length ? partPlan.parts : [null];
         if (toolsOn && (await cloneAllowed({ forge, token, cfg, full }))) workdir = await openRepoClone({ token, full, ref: headSha, forge });
-        const { checkoutFiles, reuseIndex, acScan, normIds } = await gatherCodeMaterial({
+        const { checkoutFiles, reuseIndex, acScan, normCandidates } = await gatherCodeMaterial({
           forge, token, cfg, full, headSha, files: reviewFiles, parts: parts.map((part) => part || reviewFiles), scanAc: !!ac?.rows, scanNorm: !!binding?.docsSha, dir: workdir?.dir,
         });
         norm = binding?.docsSha
-          ? await span('review.norm', () => gatherNorm({ forge, cfg, binding, touched: normIds || touchedCandidates({ files }) }))
+          ? await span('review.norm', () => gatherNorm({ forge, cfg, binding, candidates: normCandidates || collectNormCandidates(files) }))
           : binding;
         if (ac?.rows) {
           ac = acScan ? { ...ac, ...acCoverage({ slug: ac.slug, rows: ac.rows, repo: full.split('/').pop(), scan: acScan }) }
@@ -1607,7 +1607,7 @@ export async function handleReviewCommand({ payload, llm, verifyLlm, cfg, appId,
 // own files only. One clone serves them all.
 async function gatherCodeMaterial({ forge, token, cfg, full, headSha, files, parts = [files], scanAc = false, scanNorm = false, dir = null }) {
   const enabled = dir || (await cloneAllowed({ forge, token, cfg, full }));
-  if (!enabled) return { checkoutFiles: parts.map(() => ''), reuseIndex: parts.map(() => ''), acScan: null, normIds: null };
+  if (!enabled) return { checkoutFiles: parts.map(() => ''), reuseIndex: parts.map(() => ''), acScan: null, normCandidates: null };
   const maxFileBytes = cfg.review?.maxFileBytes ?? cfg.clone?.maxFileBytes ?? 20000;
   const maxTotalBytes = cfg.review?.maxTotalBytes ?? cfg.clone?.maxTotalBytes ?? 300000;
   const uniq = (part) => [...new Map(part.map((f) => [f.filename, f])).values()]; // a split file's pieces → one body
@@ -1615,7 +1615,7 @@ async function gatherCodeMaterial({ forge, token, cfg, full, headSha, files, par
     checkoutFiles: parts.map((part) => readChangedFiles(dir, uniq(part), { maxFileBytes, maxTotalBytes })),
     reuseIndex: parts.map((part) => (cfg.review?.reuseGrep === false ? '' : gatherReuseIndex(dir, uniq(part), { maxTotalBytes: cfg.review?.reuseIndexBytes ?? 40000 }))),
     acScan: scanAc ? scanAcTags(dir) : null, // the whole head checkout, not only the diff
-    normIds: scanNorm ? touchedCandidates({ files, readText: (p) => readCheckoutText(dir, p) }) : null,
+    normCandidates: scanNorm ? collectNormCandidates(files, (p) => readCheckoutText(dir, p)) : null,
   });
   return dir ? read(dir) : withRepoClone({ forge, token, full, ref: headSha }, read);
 }
@@ -1677,11 +1677,19 @@ async function gatherBinding({ forge, token, cfg, full, headSha }) {
   }
 }
 
+function collectNormCandidates(files, readText) {
+  const diagnostics = [];
+  const touched = touchedCandidates({ files, readText, diagnostics });
+  return { touched, diagnostics };
+}
+
 // The touched records at the pinned docs SHA. Best-effort like the requirements: a failure → {error}.
-async function gatherNorm({ forge, cfg, binding, touched }) {
+async function gatherNorm({ forge, cfg, binding, candidates }) {
   try {
     const docsToken = await forge.tokenFor(binding.docsRepo);
-    return await loadNormSlice({ docsToken, binding, touched, maxBytes: cfg.review?.norm?.maxBytes ?? 16000, read: forge.fileContent });
+    const { touched, diagnostics } = candidates;
+    const norm = await loadNormSlice({ docsToken, binding, touched, maxBytes: cfg.review?.norm?.maxBytes ?? 16000, read: forge.fileContent });
+    return { ...norm, diagnostics };
   } catch (e) {
     console.warn(`docs-bot: norm records unavailable from ${binding.docsRepo}@${binding.docsSha} — reviewing without them: ${e.message}`);
     return { error: e.message };
