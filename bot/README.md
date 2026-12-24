@@ -593,7 +593,7 @@ Separate from these settings is the **`DOCS_BOT_HOME=true`** variable in the rep
 ## Telemetry — traces and logs in Grafana Cloud
 
 The bot may live outside the cluster, where the log collector does not see it. So `telemetry.mjs` itself
-sends OTLP/HTTP JSON to the Grafana Cloud OTLP gateway: spans to Tempo, logs to Loki. No SDK — zero-dep is kept.
+sends OTLP/HTTP JSON to the Grafana Cloud OTLP gateway: spans to Tempo, logs to Loki. Telemetry uses no SDK.
 Without `OTEL_EXPORTER_OTLP_ENDPOINT` everything is off (no-op), the `console` output (platform logs) always stays.
 The service name is `OTEL_SERVICE_NAME`, otherwise `config.json → brand.userAgent` (`docs-bot` by default).
 

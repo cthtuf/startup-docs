@@ -106,18 +106,25 @@ def impact(service: Service, lines: dict[str, set[int]]) -> Impact:
                 if not fn.labels and watched(service, path):
                     out.unlabeled.append(f"{path}::{fn.name}")
         rows = text.splitlines()
+        yaml_path = lab.is_yaml(path)
+        yaml_tags: dict[int, list[tuple[str, str]]] = defaultdict(list)
+        if yaml_path:
+            for n, domain, rid in lab.tag_lines(text, path):
+                yaml_tags[n].append((domain, rid))
         list_lines = not path.endswith(".py") and watched(service, path)
         for n in sorted(changed):
             named = False
             if 1 <= n <= len(rows):
                 line = rows[n - 1]
-                for domain, rid in lab.spec_tags_in(line):
+                tags = yaml_tags[n] if yaml_path else lab.spec_tags_in(line)
+                for domain, rid in tags:
                     if domain in by_domain:
                         by_domain[domain][rid].append(f"{path}:{n}")
                         named = True
                 if path.endswith(".py"):
                     continue  # Python labels come from the functions above
-                for rid in lab.candidate_ids(line) - {i for _, i in lab.spec_tags_in(line)}:
+                candidates = set() if yaml_path else lab.candidate_ids(line) - {i for _, i in tags}
+                for rid in candidates:
                     for c in service.contexts:
                         if rid in known[c.domain]:
                             named = True

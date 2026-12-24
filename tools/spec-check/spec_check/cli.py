@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import ac, basis, impact, mapdoc, norm
+from . import ac, basis, impact, labels, mapdoc, norm
 from . import matrix as mx
 from .load import Docs
 from .service import open_service
@@ -122,7 +122,11 @@ def _cmd_impact(args: argparse.Namespace) -> int:
     service, _, code = _open(args)
     if service is None:
         return code
-    found = impact.impact(service, impact.changed_lines(impact.git_diff(service.binding.root, args.base)))
+    try:
+        found = impact.impact(service, impact.changed_lines(impact.git_diff(service.binding.root, args.base)))
+    except labels.YamlLabelError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     sys.stdout.write(impact.as_json(service, found) if args.json else impact.report(service, found))
     return 0
 

@@ -1,0 +1,27 @@
+{
+  "data": "data:\n  spec: plugins/synthetic/fixture.json\n  quoted: \"first \\\"quoted\\\" # spec: calc/quoted\n    # spec: calc/multiline\"\n  single: 'it''s # spec: calc/single'\n  block: |-\n    # spec: calc/block\n  folded: >2-\n    # spec: calc/folded\n  plain: url#spec:calc/fragment\n",
+  "comments": "# spec: calc/P1\ntail: [1, 2] # spec: calc/rate, calc/net\nheader: |- # spec: calc/header\n  # spec: calc/block\n",
+  "tags": [
+    [
+      1,
+      "calc",
+      "P1"
+    ],
+    [
+      2,
+      "calc",
+      "rate"
+    ],
+    [
+      2,
+      "calc",
+      "net"
+    ],
+    [
+      3,
+      "calc",
+      "header"
+    ]
+  ],
+  "incomplete": "data: \"unfinished\n  # spec: calc/ambiguous\n"
+}

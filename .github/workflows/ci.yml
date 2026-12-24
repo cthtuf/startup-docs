@@ -24,6 +24,8 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - name: Install the bot dependencies
+        run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
       - name: Bot syntax
         run: for f in bot/*.mjs bot/forge/*.mjs; do node --check "$f"; done
       - name: Bot config (config.json + config.local.json, brand guard)
