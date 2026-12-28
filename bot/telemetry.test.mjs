@@ -143,6 +143,32 @@ const attr = (rec, key) => {
   ok(!threw, 'exporter network error → reported, not thrown');
 }
 
+{
+  _resetTelemetry();
+  const { calls, fetchImpl } = capture();
+  initTelemetry({
+    env: env(), fetchImpl, flushIntervalMs: 0,
+    reviewMetrics: () => ({ total: 2, rate_limited: 1, llm_balance: 1, authors: [{ author: 'pr-author', approved: 2, changes_requested: 0, started: 1000 }], counters: {
+      other: 4, rate_limit: 8, APPROVED: 6, CHANGES_REQUESTED: 3, secret_control: 'secret-value',
+    } }),
+  });
+  await flush();
+  const metrics = calls[0].body.resourceMetrics[0].scopeMetrics[0].metrics;
+  ok(calls[0].url.endsWith('/v1/metrics') && metrics.length === 3, 'exports review families even without spans or logs');
+  ok(metrics[0].sum.dataPoints.map((p) => p.asInt).join(',') === '8,4', '403 metrics split by reason');
+  ok(metrics[1].sum.dataPoints.map((p) => p.asInt).join(',') === '6,3', 'published metrics split by verdict');
+  ok(metrics[2].gauge.dataPoints.map((p) => p.asInt).join(',') === '2,1,1', 'unique queue gauge separates GitHub and LiteLLM delays');
+  ok(metrics[2].gauge.dataPoints.every((p) => attr(p, 'environment') === 'prod'), 'environment is a Prometheus point label');
+  const authorResource = calls[0].body.resourceMetrics[1];
+  const authorPoints = authorResource.scopeMetrics[0].metrics[0].sum.dataPoints;
+  ok(authorPoints.map((point) => point.asInt).join(',') === '2,0' &&
+    authorPoints.every((point) => attr(point, 'author') === 'pr-author' && point.startTimeUnixNano === '1000000000'),
+  'author metrics include both verdicts and a stable initial timestamp');
+  ok(attr(authorResource.resource, 'service.version') === undefined, 'author counters keep the same series after an image rollout');
+  // ac: docs-bot-latest-head#AC-11
+  ok(!JSON.stringify(metrics).includes('secret-value'), 'metrics use an allowlist of counters and labels');
+}
+
 _resetTelemetry();
 if (failures) {
   console.error(`\nFAIL — ${failures} telemetry check(s)`);

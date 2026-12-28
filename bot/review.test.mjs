@@ -15,7 +15,7 @@ import {
   resolveContractSource, contractConfigured, checkContract, loadReviewContract, handleReviewGate, syncApproveBody,
   VERDICT_LINE, setVerdictLine, effectiveVerdict, isFinding, escalateFindings, applyDeferred, DEFERRED_RULE,
   parseHumanVerifyJson, applyHumanVerifyResult, verifyHumanCall, formatPriorThread,
-  handleReviewCommand, LLM_UNAVAILABLE_MARKER, llmUnavailableBody, llmUnavailableNoted, llmFailureIsFinal,
+  handleReviewCommand, runQueuedReview, LLM_UNAVAILABLE_MARKER, llmUnavailableBody, llmUnavailableNoted, llmFailureIsFinal,
   fitReviewPrompt, promptBytes, diffOmittedFiles, coverageNote, promptTooLargeBody, PROMPT_TOO_LARGE_MARKER,
   parseRequirementFile, selectActiveRequirements, renderRequirementsSection, requirementsAttr, loadRequirements,
   coverageGaps, coverageFindings, mergeFindings, requirementsOmitted,
@@ -26,8 +26,11 @@ import {
 import { planGate } from './ac.mjs';
 import { generateKeyPairSync } from 'node:crypto';
 import { extractIntroducedIdentifiers, LlmError, llmErrorReason, isTerminalLlmStatus, grepRepo, buildDiffText } from './core.mjs';
-import { claimReview } from './forge/github.mjs';
-import { mkdtempSync, writeFileSync as writeFileSyncT } from 'node:fs';
+import { claimReview, createGithubForge } from './forge/github.mjs';
+import { createInbox } from './ingest.mjs';
+import { withLlmBalanceRetry } from './review-balance.mjs';
+import { openReviewQueue } from './review-queue.mjs';
+import { mkdtempSync, rmSync, writeFileSync as writeFileSyncT } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync as spawnSyncT } from 'node:child_process';
@@ -350,6 +353,7 @@ ok(commandGateDecision({ payload: icom({ assoc: 'NONE' }), cfg: noAssocCfg }).ok
   ok(!contractConfigured({ review: { contractSource: null } }) && !contractConfigured({}) && !contractConfigured({ review: { contractSource: {} } }),
     'contractConfigured: null / absent / empty → not configured (code review skipped)');
   ok(contractConfigured({ review: { contractSource: { repo: 'acme/dev-kit' } } }), 'contractConfigured: half-configured counts as configured (and then throws)');
+
   // Per-repo contract repo (<prefix>CONTRACT_REPO → rc.contractRepo): replaces the repo, path/ref stay instance-wide.
   const s3 = resolveContractSource({ review: { contractSource: { repo: 'acme/dev-kit', path, ref: 'v1' } } }, { contractRepo: 'beta/kit' });
   ok(s3.repo === 'beta/kit' && s3.path === path && s3.ref === 'v1', 'resolveContractSource: rc.contractRepo wins, path + ref from the config');
@@ -835,7 +839,7 @@ const cleanMerge = (over = {}) => ({
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
   const contract = Buffer.from('rules\n## Output\n{"verdict": "approve"}').toString('base64');
   const APPROVE_JSON = JSON.stringify({ verdict: 'approve', summary: 'OK.\n\nVerdict: no changes required.', comments: [] });
-  const run = async ({ fx = cleanMerge(), reviews = [approvedAt('a1')], comments = [], repo = {}, llm: llmImpl, chat = null, command = false, lastAttempt = false, requirements, noContract = false, prFiles = null, top = {}, reviewCfg = {} } = {}) => {
+  const run = async ({ fx = cleanMerge(), reviews = [approvedAt('a1')], comments = [], repo = {}, llm: llmImpl, chat = null, command = false, lastAttempt = false, requirements, noContract = false, prFiles = null, top = {}, reviewCfg = {}, durable = null, durableJob = null } = {}) => {
     const posted = [];
     const prompts = [];
     let llmCalls = 0;
@@ -853,6 +857,8 @@ const cleanMerge = (over = {}) => ({
       if (u.includes('/pulls/5/reviews') && m === 'POST') { posted.push({ kind: 'review', ...JSON.parse(init.body) }); return reply(200, { id: 9 }); }
       if (u.includes('/pulls/5/reviews')) return reply(200, reviews);
       if (u.includes('/issues/5/comments') && m === 'POST') { posted.push({ kind: 'comment', ...JSON.parse(init.body) }); return reply(201, { id: 10 }); }
+      const commandId = /\/issues\/comments\/(\d+)$/.exec(u)?.[1];
+      if (commandId && m === 'GET') return reply(200, { id: Number(commandId), user: { type: 'User', login: 'other-reviewer' }, author_association: 'MEMBER', body: '/docs-review' });
       if (u.includes('/issues/comments/1/reactions') && m === 'POST') { posted.push({ kind: 'reaction', ...JSON.parse(init.body) }); return reply(201, {}); }
       if (u.includes('/issues/5/comments')) return reply(200, comments);
       if (u.includes('/pulls/5/comments')) return reply(200, []);
@@ -872,8 +878,13 @@ const cleanMerge = (over = {}) => ({
       repos: { 'on-repo': { review: { enabled: true, ...repo } } },
     };
     try {
-      const out = command
-        ? await handleReviewCommand({ payload: { action: 'created', issue: { number: 5, pull_request: {} }, repository: { name: 'on-repo', owner: { login: 'acme' } }, comment: { id: 1, user: { type: 'User', login: 'dev' }, author_association: 'MEMBER', body: '/docs-review' } }, llm, verifyLlm: llm, cfg: ccfg, appId: 1, appKey, lastAttempt })
+      const out = durable
+        ? await runQueuedReview({
+          forge: createGithubForge({ appId: 1, appKey }), cfg: ccfg, queue: durable,
+          job: durableJob ?? { id: 'test-review-operation', full: 'acme/on-repo', prNumber: 5, headSha: 'h1', commentId: 1 },
+          llm: withLlmBalanceRetry(llm, durable, 'test-model'), verifyLlm: llm, lastAttempt,
+        })
+        : command ? await handleReviewCommand({ payload: { action: 'created', issue: { number: 5, pull_request: {} }, repository: { name: 'on-repo', owner: { login: 'acme' } }, comment: { id: 1, user: { type: 'User', login: 'dev' }, author_association: 'MEMBER', body: '/docs-review' } }, llm, verifyLlm: llm, cfg: ccfg, appId: 1, appKey, lastAttempt })
         : await handleReviewGate({ event: 'pull_request', payload: prEv(), llm, verifyLlm: llm, cfg: ccfg, appId: 1, appKey, lastAttempt });
       return { out, posted, llmCalls, prompts, threw: null };
     } catch (e) {
@@ -911,6 +922,24 @@ const cleanMerge = (over = {}) => ({
   ok(!nc.threw && nc.llmCalls === 0 && !nc.posted.some((p) => p.kind !== 'reaction') && nc.out.result.skipped === 'review.contractSource not configured',
     'e2e contract: contractSource not set → code review skipped with a reason');
 
+  let stored;
+  const durable = {
+    publication: () => stored,
+    beginPublication: (_id, data) => { stored = { followups: JSON.stringify(data) }; },
+    published: () => { stored.review_key = 'review-9'; },
+    pause: () => null,
+    defer: () => 12345,
+  };
+  const applied = await run({ reviews: [], durable });
+  ok(review(applied)?.event === 'APPROVE' && JSON.parse(stored?.followups).author === 'dev',
+    'durable command: attributes published review to the PR author instead of the command author');
+  stored = undefined;
+  const waiting = await run({ reviews: [], durable, lastAttempt: true, llm: () => {
+    throw new LlmError('LLM -> 402 Insufficient Balance', { status: 402, terminal: true, reason: '402 Insufficient Balance' });
+  } });
+  ok(waiting.threw?.deferReason === 'llm_balance' && waiting.threw.until === 12345 &&
+    waiting.posted.every((entry) => entry.kind === 'reaction'), 'durable command: balance error defers without a terminal comment');
+
   // Per-repo contract repo (<prefix>CONTRACT_REPO): the code review reads the contract from it.
   const pc = await run({ command: true, repo: { contractRepo: 'beta/kit' } });
   ok(!pc.threw && pc.out.result.contract === 'beta/kit@main blob=c2', 'e2e contract: per-repo CONTRACT_REPO → contract read from that repo');
@@ -928,6 +957,97 @@ const cleanMerge = (over = {}) => ({
   ok(parts.prompts.some((p) => p.includes('FINAL PASS OF A REVIEW IN PARTS')) && parts.llmCalls === 4, 'e2e parts: + one synthesis request');
   ok(review(parts)?.event === 'APPROVE' && !parts.out.result.coverage.unseen.length, 'e2e parts: every file seen → the approve stands');
   ok(partPrompts.every((p) => (p.match(/^### src\//gm) || []).length === 1), 'e2e parts: each part carries only its own file');
+  // ac: docs-bot-latest-head#AC-6
+  const inboxAttempts = [];
+  const scheduledRetries = [];
+  const partCalls = [];
+  let finishJob;
+  const finishedJob = new Promise((resolve) => { finishJob = resolve; });
+  const inbox = createInbox({
+    run: async (_job, attempt) => {
+      inboxAttempts.push(attempt);
+      const result = await run({ ...bigPr, llm: (prompt) => {
+        const file = /\[this part\] (src\/[^\s]+)/.exec(prompt)?.[1];
+        if (!file) return APPROVE_JSON;
+        partCalls.push(file);
+        if (file === 'src/b.js' && partCalls.filter((name) => name === file).length === 1) return '';
+        return APPROVE_JSON;
+      } });
+      finishJob(result);
+      return Boolean(result.threw);
+    },
+    setTimer: (_callback, delay) => scheduledRetries.push(delay),
+    clearTimer: () => {},
+    log: () => {},
+  });
+  inbox.push({ delivery: 'multipart-review' });
+  const recovered = await finishedJob;
+  await new Promise(setImmediate); // Let the inbox settle the job before checking its timers.
+  await inbox.drain();
+  ok(inboxAttempts.join(',') === '1' && !scheduledRetries.length && !recovered.threw,
+    'e2e malformed review: recovery stays within the first inbox attempt and schedules no delayed retry');
+  ok(partCalls.sort().join(',') === 'src/a.js,src/b.js,src/b.js,src/c.js',
+    'e2e malformed review: only the failed part calls the model again');
+  ok(recovered.llmCalls === 5 && recovered.posted.filter((p) => p.kind === 'review').length === 1 && review(recovered)?.event === 'APPROVE',
+    'e2e malformed review: recovery still synthesizes and publishes the review once');
+
+  const repairableDraft = '{"verdict":"approve","summary":"OK","comments":[],}';
+  const repair = await run({ ...bigPr, llm: (prompt) => {
+    if (prompt === repairableDraft) return APPROVE_JSON;
+    if (prompt.includes('[this part] src/b.js')) return repairableDraft;
+    return APPROVE_JSON;
+  } });
+  ok(!repair.threw && review(repair)?.event === 'APPROVE' && repair.llmCalls === 5
+    && repair.prompts.filter((p) => p === repairableDraft).length === 1
+    && repair.prompts.filter((p) => p.includes('[this part] src/b.js')).length === 1,
+    'e2e malformed review: a repairable response is reformatted without sending the diff again');
+
+  const changesDraft = repairableDraft.replace('approve', 'request_changes');
+  const untrustedRepair = await run({ ...bigPr, llm: (prompt) => {
+    if (prompt === changesDraft) return APPROVE_JSON;
+    if (!prompt.includes('[this part] src/b.js')) return APPROVE_JSON;
+    return changesDraft;
+  } });
+  ok(!untrustedRepair.threw && untrustedRepair.out.results[0].outcome === 'review_incomplete' && !review(untrustedRepair)
+    && untrustedRepair.prompts.filter((p) => p.includes('[this part] src/b.js')).length === 2,
+    'e2e malformed review: a repair cannot turn a request for changes into an approval');
+
+  const exhausted = await run({ ...bigPr, llm: (prompt) => prompt.includes('[this part] src/b.js') ? '{}' : APPROVE_JSON });
+  ok(!exhausted.threw && exhausted.out.results[0].outcome === 'review_incomplete'
+    && exhausted.out.results[0].failedParts.join(',') === '2' && !review(exhausted),
+    'e2e malformed review: exhausted part recovery acknowledges an incomplete review without publishing a verdict');
+  ok(exhausted.llmCalls === 5 && exhausted.prompts.filter((p) => p.includes('[this part] src/b.js')).length === 3
+    && exhausted.prompts.filter((p) => /\[this part\] src\/[ac]\.js/.test(p)).length === 2
+    && exhausted.posted.some((p) => p.kind === 'comment' && p.body.includes('Review incomplete:')),
+    'e2e malformed review: bounded local recovery lets the other parts finish and reports the failed part');
+
+  // ac: docs-bot-latest-head#AC-12
+  const queueDir = mkdtempSync(join(tmpdir(), 'docs-bot-part-test-'));
+  const queuePath = join(queueDir, 'queue.sqlite3');
+  let queue = await openReviewQueue(queuePath);
+  try {
+    const intent = { full: 'acme/on-repo', repo: 'acme/on-repo', prNumber: 5, prs: [5], headSha: 'h1' };
+    queue.replace(null, [{ ...intent, commentId: 1 }]);
+    const first = queue.claim().job;
+    const missing = await run({ ...bigPr, durable: queue, durableJob: first,
+      llm: (prompt) => prompt.includes('[this part] src/b.js') ? '{}' : APPROVE_JSON });
+    ok(missing.out?.outcome === 'review_incomplete' && !review(missing),
+      'durable multipart review: the first attempt records the incomplete result');
+    queue.finish(first.id);
+    queue.close();
+    queue = await openReviewQueue(queuePath);
+    queue.replace(null, [{ ...intent, commentId: 2 }]);
+    const next = queue.claim().job;
+    const resumed = await run({ ...bigPr, durable: queue, durableJob: next,
+      comments: missing.posted.filter((p) => p.kind === 'comment').map((p) => ({ user: BOT, body: p.body })) });
+    ok(resumed.llmCalls === 2 && resumed.prompts[0].includes('[this part] src/b.js') && review(resumed)?.event === 'APPROVE',
+      'durable multipart review: after reopening SQLite only the failed part and synthesis call the model');
+    queue.finish(next.id);
+  } finally {
+    queue.close();
+    rmSync(queueDir, { recursive: true, force: true });
+  }
+
   const finding = JSON.stringify({ verdict: 'request_changes', summary: 'Bug.\n\nVerdict: changes required.', comments: [{ path: 'src/b.js', line: 3, body: 'bug', severity: 'major', confidence: 95 }] });
   const keepAll = JSON.stringify({ keep: [0], drop: [] });
   const oneBad = await run({ ...bigPr, command: true, llm: (u) => (u.includes('FINDINGS TO VERIFY') ? keepAll : u.includes('[this part] src/b.js') ? finding : APPROVE_JSON) });
@@ -959,6 +1079,7 @@ const cleanMerge = (over = {}) => ({
   ok(!review(t402), 'e2e llm: 402 → no review posted');
   const again = await run({ ...fresh, comments: cm.map((x) => ({ user: BOT, body: x.body })), llm: () => { throw new LlmError('LLM -> 402 x', { status: 402, terminal: true, reason: '402 Insufficient Balance' }); } });
   ok(!again.threw && !again.posted.some((p) => p.kind === 'comment') && again.out.results[0].commented === false, 'e2e llm: 402 again on the same head → no second comment');
+  // ac: docs-bot-latest-head#AC-13
   const e503 = () => { throw new LlmError('LLM -> 503 overloaded', { status: 503, reason: '503 overloaded' }); };
   const last = await run({ ...fresh, llm: e503, lastAttempt: true });
   ok(!last.threw && last.posted.filter((p) => p.kind === 'comment').length === 1 && last.out.results[0].outcome === 'llm_unavailable', 'e2e llm: 503 on the last attempt → comment, acknowledged');

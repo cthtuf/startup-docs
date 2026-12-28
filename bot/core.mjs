@@ -9,6 +9,7 @@ import { join, relative, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { withRepoClone } from './clone.mjs';
 import { span } from './telemetry.mjs';
+import { reviewSignal } from './review-execution.mjs';
 import { t, fillPrompt, outputLanguageName, cardTemplateFile } from './i18n.mjs';
 
 const ZERO_SHA = '0000000000000000000000000000000000000000';
@@ -273,6 +274,8 @@ export class LlmError extends Error {
 // 413 — the request body exceeds the proxy/ingress limit in front of the LLM: the same request hits it again, a retry is useless.
 const TERMINAL_LLM_STATUS = new Set([401, 402, 403, 413]);
 export const isTerminalLlmStatus = (status) => TERMINAL_LLM_STATUS.has(status);
+export const isLlmBalanceError = (error) =>
+  error instanceof LlmError && error.status === 402 && error.balance !== false && /\binsufficient[\s_-]*balance\b/i.test(error.reason);
 
 // "402 Insufficient Balance" from a LiteLLM answer like
 // {"error":{"message":"litellm.APIError: APIError: DeepseekException - Insufficient Balance. Received Model Group=…"}}.
@@ -306,9 +309,16 @@ function transportError(e, timeoutMs) {
 
 async function httpError(r) {
   const text = await r.text().catch(() => '');
-  return new LlmError(`LLM -> ${r.status} ${text}`, {
-    status: r.status, terminal: isTerminalLlmStatus(r.status), reason: llmErrorReason(r.status, text),
+  const reason = llmErrorReason(r.status, text);
+  const failure = new LlmError(`LLM -> ${reason}`, {
+    status: r.status, terminal: isTerminalLlmStatus(r.status), reason,
   });
+  if (r.status === 402 && /budgetexceeded|budget[ _-]+exceeded|virtual[ _-]+key/i.test(text)) failure.balance = false;
+  if (isLlmBalanceError(failure)) {
+    failure.reason = '402 Insufficient Balance';
+    failure.message = 'LLM -> 402 Insufficient Balance';
+  }
+  return failure;
 }
 
 // `stream:true` (the review path) bypasses undici's 300-second headersTimeout: the headers arrive at once and tokens
@@ -323,6 +333,8 @@ export function makeLlm({ base, key, model, temperature = 0.1, extraBody, stream
     'gen_ai.request.model': model, 'llm.stream': stream, 'llm.tools': tools ? tools.length : undefined,
     'llm.prompt_chars': messages.reduce((n, m) => n + String(m.content || '').length, 0),
   }, async (s) => {
+    const superseded = reviewSignal();
+    superseded?.throwIfAborted();
     const payload = {
       ...(extraBody || {}),
       model,
@@ -340,7 +352,7 @@ export function makeLlm({ base, key, model, temperature = 0.1, extraBody, stream
         method: 'POST',
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        signal: ac.signal,
+        signal: superseded ? AbortSignal.any([ac.signal, superseded]) : ac.signal,
       });
       if (!r.ok) throw await httpError(r);
       let msg;
@@ -354,6 +366,7 @@ export function makeLlm({ base, key, model, temperature = 0.1, extraBody, stream
       s.setAttributes({ 'llm.response_chars': String(msg.content ?? '').length, 'llm.tool_calls': msg.tool_calls?.length || undefined });
       return msg;
     } catch (e) {
+      superseded?.throwIfAborted();
       const err = transportError(e, timeoutMs);
       s.setAttributes({ 'llm.error_status': err.status ?? undefined, 'llm.error_terminal': err.terminal });
       throw err;

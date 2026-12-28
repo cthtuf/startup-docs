@@ -131,12 +131,21 @@ export function buildSynthesisUserMessage({ full, prNumber, files, parts, review
 export async function mapLimit(items, n, fn) {
   const out = new Array(items.length);
   let next = 0;
+  let failed = false;
+  let failure;
   const worker = async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const i = next++;
-      out[i] = await fn(items[i], i);
+      try {
+        out[i] = await fn(items[i], i);
+      } catch (error) {
+        if (!failed) failure = error;
+        failed = true;
+      }
     }
   };
+  // In-flight parts must finish saving their results before the caller releases the review.
   await Promise.all(Array.from({ length: Math.max(1, Math.min(n, items.length)) }, worker));
+  if (failed) throw failure;
   return out;
 }

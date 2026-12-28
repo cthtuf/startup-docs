@@ -3,8 +3,8 @@
 // the current head. The event is synthetic (pull_request/synchronize); from there the path is the webhook's: the gate,
 // the dedup by head SHA and the review lock prevent a double review if the webhook did arrive after all.
 //
-// Why: Forgejo has no webhook redelivery (GitHub has redeliver.mjs), and the kubernetes runtime queue lives in
-// memory, so a pod restart loses what was not started. Enabled by a flag for both providers: sweep.enabled / BOT_SWEEP.
+// Forgejo may lose deliveries that GitHub can redeliver. A durable queue also skips heads it already knows.
+// Enabled for either provider with sweep.enabled / BOT_SWEEP.
 
 import { resolveReviewCfg, alreadyReviewed } from './review.mjs';
 import { isBotUser } from './forge/common.mjs';
@@ -26,7 +26,7 @@ export async function sweepTargets(pulls, reviewsOf, botLogin) {
 // A synthetic pull_request event shaped like a GitHub webhook — reviewGateDecision and processEvent accept it.
 export function sweepJob(repo, pr) {
   return {
-    delivery: `sweep:${repo.full_name}#${pr.number}@${String(pr.head.sha).slice(0, 12)}`,
+    delivery: `sweep:${repo.full_name}#${pr.number}@${pr.head.sha}`,
     event: 'pull_request',
     payload: {
       action: 'synchronize',
@@ -38,7 +38,7 @@ export function sweepJob(repo, pr) {
 }
 
 // I/O. One pass: { repos, queued, dropped }. enqueue(job) → false when the queue is full (the next pass picks it up).
-export async function runSweep({ forge, cfg, enqueue }) {
+export async function runSweep({ forge, cfg, enqueue, knownHead = () => false }) {
   const token = await forge.tokenFor(cfg.stateRepo);
   const repos = await forge.listOrgRepos(token, cfg);
   let queued = 0;
@@ -49,11 +49,13 @@ export async function runSweep({ forge, cfg, enqueue }) {
     const rc = resolveReviewCfg({ ...cfg, repos: { [name]: meta } }, name);
     if (!rc.enabled) continue;
     const pulls = await forge.listOpenPulls(token, full);
-    const targets = await sweepTargets(pulls, (n) => forge.listReviews(token, full, n), rc.botLogin);
+    const untracked = (pulls || []).filter((pr) => !knownHead({ repo: full, prNumber: pr.number, headSha: pr.head?.sha }));
+    const targets = await sweepTargets(untracked, (n) => forge.listReviews(token, full, n), rc.botLogin);
     const repo = { name, full_name: full, owner: { login: cfg.org } };
     for (const pr of targets) {
-      if (enqueue(sweepJob(repo, pr))) queued++;
-      else dropped++;
+      const result = enqueue(sweepJob(repo, pr));
+      if (result === 'accepted' || result === true) queued++;
+      else if (result !== 'duplicate') dropped++;
     }
   }
   return { repos: repos.length, queued, dropped };

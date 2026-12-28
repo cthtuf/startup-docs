@@ -590,6 +590,29 @@ Separate from these settings is the **`DOCS_BOT_HOME=true`** variable in the rep
   layer decided (`repo`/`org`). A summary across all repos — `doc-sync.yml` with `mode=effective` (or
   `GH_TOKEN=… node bot/effective.mjs [repo …]`).
 
+## Review queue and recovery
+
+For direct webhooks on a single replica, set `BOT_REVIEW_QUEUE_DB_PATH` to a file on a private persistent
+volume and run the bot with Node 24. The bot acknowledges review events after storing them. Webhooks,
+CI, and sweep share one review slot per repository and PR. Repeated delivery for the same head keeps
+the existing task and its retry schedule. When Forge confirms a newer head, the queue replaces any
+waiting task and cancels the worker for the old head. A request already sent to the model may have
+consumed tokens before the cancellation arrived.
+
+Malformed model output is retried immediately within the affected part. A dependency outage uses
+the normal queue retry schedule, and a confirmed insufficient-balance response pauses the review model.
+The direct queue checkpoints completed parts and reuses them on retry or on an explicit review command
+after an incomplete review with the same inputs. The SQLite file contains review results and must remain
+private. Keep the database and WAL on the same volume. A command issued after a completed review can
+request another review at the same head.
+
+For YMQ workers, set `BOT_REVIEW_STATE_REPO` to a private repository accessible by every worker, and
+optionally `BOT_REVIEW_STATE_BRANCH` to an existing writable branch (defaults to the configured state branch).
+The shared state stores only scheduling metadata and gives the active head a lease, so workers discard
+stale deliveries and cancel superseded model calls. YMQ still owns delivery and redelivery. Completed-part
+checkpoints are currently available for the direct SQLite queue. YMQ workers keep their original
+execution path until the shared state repository is configured.
+
 ## Telemetry — traces and logs in Grafana Cloud
 
 The bot may live outside the cluster, where the log collector does not see it. So `telemetry.mjs` itself

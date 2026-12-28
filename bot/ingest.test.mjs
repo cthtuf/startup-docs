@@ -36,6 +36,45 @@ function gate() {
 
 const job = (n) => ({ delivery: `g-${n}`, event: 'push', body: '{}' });
 
+{
+  let writable = false;
+  const reviewQueue = {
+    acceptEvent: () => { if (!writable) throw new Error('SQLite unavailable'); return 'accepted'; },
+    claim: () => undefined,
+  };
+  const inbox = createInbox({ run: async () => false, reviewQueue, persistReview: (job) => job, log: () => {} });
+  ok(!inbox.push(job(1)), 'SQLite unavailable: refuse admission before HTTP can acknowledge');
+  writable = true;
+  ok(inbox.push(job(1)), 'retry can be admitted once SQLite is writable');
+  await inbox.drain();
+}
+
+{
+  const ready = [];
+  const reviewQueue = {
+    acceptEvent: (work) => { ready.push({ job: { ...work, durable: true }, attempt: 1 }); return 'accepted'; },
+    claim: ({ transportOnly = false } = {}) => transportOnly ? undefined : ready.shift(),
+    finish() {},
+  };
+  const g = gate();
+  const inbox = createInbox({
+    reviewQueue, run: g.run, concurrency: 1,
+    persistReview: (work) => work.event === 'pull_request' ? work : null,
+  });
+  inbox.push({ ...job(1), event: 'pull_request' });
+  inbox.push({ ...job(2), event: 'pull_request' });
+  inbox.push(job(3));
+  await settle();
+  g.release(0);
+  await settle();
+  ok(g.waiting[1].job.delivery === 'g-3', 'durable review backlog does not starve card events');
+  g.release(1);
+  await settle();
+  ok(g.waiting[2].job.delivery === 'g-2', 'the next worker slot goes back to durable review');
+  g.release(2);
+  await inbox.drain();
+}
+
 // --- createInbox ---
 {
   const g = gate();

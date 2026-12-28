@@ -120,13 +120,16 @@ const NOOP_SPAN = {
   setAttributes() { return this; }, setError() { return this; }, recordException() { return this; },
 };
 
-export function initTelemetry({ env = process.env, fetchImpl = nativeFetch, flushIntervalMs = 10000 } = {}) {
+export function initTelemetry({ env = process.env, fetchImpl = nativeFetch, flushIntervalMs = 10000, reviewMetrics = null, reviewMetricsPrefix = 'doc_bot' } = {}) {
   const endpoint = String(env.OTEL_EXPORTER_OTLP_ENDPOINT || '').trim().replace(/\/+$/, '');
   if (!endpoint) { exporter = null; return false; }
   exporter = {
     endpoint,
     headers: parseOtlpHeaders(env.OTEL_EXPORTER_OTLP_HEADERS),
     fetchImpl,
+    reviewMetrics,
+    reviewMetricsPrefix,
+    environment: parseOtlpHeaders(env.OTEL_RESOURCE_ATTRIBUTES)['deployment.environment'] || 'unknown',
     resource: {
       attributes: toKeyValues({
         ...parseOtlpHeaders(env.OTEL_RESOURCE_ATTRIBUTES), // same k=v,k=v grammar
@@ -209,6 +212,41 @@ export function installFetchTracing() {
   };
 }
 
+export function reviewOtlpMetrics({ total, rate_limited, llm_balance, counters, authors = [] }, environment, prefix, time = nowNs()) {
+  const point = (labels, value) => ({
+    attributes: toKeyValues({ environment, ...labels }), asInt: String(value ?? 0), timeUnixNano: time,
+  });
+  const counter = (name, label, values) => ({
+    name,
+    sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints: values.map((v) => point({ [label]: v }, counters[v])) },
+  });
+  const metrics = [
+    counter(`${prefix}_github_http_403_total`, 'reason', ['rate_limit', 'other']),
+    counter(`${prefix}_review_verdicts_total`, 'verdict', ['APPROVED', 'CHANGES_REQUESTED']),
+    {
+      name: `${prefix}_review_queue_prs`,
+      gauge: { dataPoints: [
+        point({ state: 'total' }, total),
+        point({ state: 'rate_limited' }, rate_limited),
+        point({ state: 'llm_balance' }, llm_balance),
+      ] },
+    },
+  ];
+  if (authors.length) {
+    metrics.push({
+      name: `${prefix}_review_verdicts_by_author_total`,
+      sum: {
+        aggregationTemporality: 2, isMonotonic: true,
+        dataPoints: authors.flatMap(({ author, approved, changes_requested, started }) => [
+          { ...point({ author, verdict: 'APPROVED' }, approved), startTimeUnixNano: String(BigInt(started) * 1_000_000n) },
+          { ...point({ author, verdict: 'CHANGES_REQUESTED' }, changes_requested), startTimeUnixNano: String(BigInt(started) * 1_000_000n) },
+        ]),
+      },
+    });
+  }
+  return metrics;
+}
+
 // Send everything buffered. Bounded by timeoutMs; failures are reported to the RAW console (not bridged,
 // so a broken exporter cannot feed itself) and the batch is dropped — at-most-once by design.
 export async function flush({ timeoutMs = 3000 } = {}) {
@@ -220,8 +258,13 @@ export async function flush({ timeoutMs = 3000 } = {}) {
   }
   const spans = spanBuf; const logs = logBuf;
   spanBuf = []; logBuf = [];
-  if (!spans.length && !logs.length) return;
-  const { endpoint, headers, resource, fetchImpl } = exporter;
+  const { endpoint, headers, resource, fetchImpl, reviewMetrics, reviewMetricsPrefix, environment } = exporter;
+  let metrics;
+  if (reviewMetrics) {
+    try { metrics = reviewOtlpMetrics(reviewMetrics(), environment, reviewMetricsPrefix); }
+    catch { rawConsole.warn('telemetry: review queue metrics unavailable'); }
+  }
+  if (!spans.length && !logs.length && !metrics) return;
   const signal = AbortSignal.timeout(timeoutMs);
   const post = async (path, body) => {
     const r = await fetchImpl(`${endpoint}${path}`, {
@@ -230,10 +273,20 @@ export async function flush({ timeoutMs = 3000 } = {}) {
       body: JSON.stringify(body),
       signal,
     });
-    if (!r.ok) throw new Error(`${path} -> ${r.status} ${String(await r.text()).slice(0, 300)}`);
+    if (!r.ok) throw new Error(`${path} -> ${r.status}`);
   };
   const jobs = [];
   if (spans.length) jobs.push(post('/v1/traces', { resourceSpans: [{ resource, scopeSpans: [{ scope: SCOPE, spans }] }] }));
+  if (metrics) {
+    const byAuthor = metrics.find((metric) => metric.name === `${reviewMetricsPrefix}_review_verdicts_by_author_total`);
+    const resourceMetrics = [{ resource, scopeMetrics: [{ scope: SCOPE, metrics: metrics.filter((metric) => metric !== byAuthor) }] }];
+    if (byAuthor) {
+      // Preserve a single counter series per author and verdict across image rollouts.
+      const stableResource = { attributes: resource.attributes.filter(({ key }) => key !== 'service.version') };
+      resourceMetrics.push({ resource: stableResource, scopeMetrics: [{ scope: SCOPE, metrics: [byAuthor] }] });
+    }
+    jobs.push(post('/v1/metrics', { resourceMetrics }));
+  }
   if (logs.length) jobs.push(post('/v1/logs', { resourceLogs: [{ resource, scopeLogs: [{ scope: SCOPE, logRecords: logs }] }] }));
   for (const res of await Promise.allSettled(jobs)) {
     if (res.status === 'rejected') rawConsole.error(`telemetry: export failed — ${res.reason?.message || res.reason}`);

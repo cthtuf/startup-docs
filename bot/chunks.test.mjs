@@ -52,5 +52,19 @@ let peak = 0;
 const res = await mapLimit([1, 2, 3, 4, 5], 2, async (x) => { inFlight++; peak = Math.max(peak, inFlight); await new Promise((s) => setTimeout(s, 5)); inFlight--; return x * 2; });
 ok(res.join(',') === '2,4,6,8,10' && peak === 2, 'mapLimit: order kept, at most n in flight');
 
+const blocked = Promise.withResolvers();
+const error = new Error('provider unavailable');
+const started = [];
+let settled = false;
+const stopped = mapLimit([1, 2, 3], 2, async (item) => {
+  started.push(item);
+  if (item === 1) throw error;
+  await blocked.promise;
+}).catch((cause) => { settled = true; return cause; });
+await new Promise(setImmediate);
+ok(!settled && started.join(',') === '1,2', 'mapLimit: a failure stops new parts and waits for the in-flight part');
+blocked.resolve();
+ok(await stopped === error && started.join(',') === '1,2', 'mapLimit: the original provider error propagates after the other part settles');
+
 console.log(`\n${failures ? `FAIL (${failures} failed)` : 'PASS — review in parts'}`);
 process.exit(failures ? 1 : 0);

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # docs-bot — small Node service: a serverless container (webhook via a message queue) or a pod
 # in a cluster (webhook straight to the pod); the same image serves both.
-FROM node:20-alpine
+FROM node:24-alpine
 # git: the bot shallow-clones each repo at the exact head SHA (clone.mjs) to read whole files before
 # writing the card. alpine ships without it. ca-certificates so the HTTPS fetch to the forge verifies.
 RUN apk add --no-cache git ca-certificates

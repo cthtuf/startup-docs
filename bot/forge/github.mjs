@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { brand } from '../config.mjs';
 import { resolveRepoMeta, sameOrg, DEFAULT_VAR_PREFIX } from '../repo-settings.mjs';
 import { verifyHmac } from './common.mjs';
+import { githubRequest, GitHubApiError } from './github-rate.mjs';
 
 const API = 'https://api.github.com';
 const WEB = 'https://github.com';
@@ -18,9 +19,9 @@ const ghHeaders = (token) => ({
 });
 
 export async function gh(token, path, init = {}) {
-  const r = await fetch(`${API}${path}`, { ...init, headers: { ...ghHeaders(token), ...(init.headers || {}) } });
+  const r = await githubRequest(`${API}${path}`, { ...init, headers: { ...ghHeaders(token), ...(init.headers || {}) } });
   if (r.status === 404) return null;
-  if (!r.ok) throw new Error(`GH ${path} -> ${r.status} ${await r.text()}`);
+  if (!r.ok) throw new GitHubApiError(r.status);
   if (r.status === 204) return {};
   return r.json();
 }
@@ -42,8 +43,8 @@ export function appJwt(appId, privateKeyPem) {
 }
 
 async function ghApp(jwt, path, init = {}) {
-  const r = await fetch(`${API}${path}`, { ...init, headers: { ...ghHeaders(jwt), ...(init.headers || {}) } });
-  if (!r.ok) throw new Error(`GH App ${path} -> ${r.status} ${await r.text()}`);
+  const r = await githubRequest(`${API}${path}`, { ...init, headers: { ...ghHeaders(jwt), ...(init.headers || {}) } });
+  if (!r.ok) throw new GitHubApiError(r.status);
   return r.json();
 }
 
@@ -103,6 +104,20 @@ export async function ensureBranch(token, repo, branch, baseBranch) {
     body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: baseRef.object.sha }),
   });
 }
+export async function compareAndSetFile(token, repo, branch, path, version, content) {
+  try {
+    await gh(token, '/repos/' + repo + '/contents/' + encodeURI(path), {
+      method: 'PUT',
+      body: JSON.stringify({ message: 'Update review state [skip ci]', branch,
+        content: Buffer.from(content).toString('base64'), ...(version ? { sha: version } : {}) }),
+    });
+    return true;
+  } catch (error) {
+    if (error.status === 409 || error.status === 422) return false;
+    throw error;
+  }
+}
+
 export async function putFile(token, repo, branch, path, contentStr, message) {
   const apiPath = `/repos/${repo}/contents/${encodeURI(path)}`;
   const refQuery = `?ref=${encodeURIComponent(branch)}`;
@@ -148,14 +163,14 @@ export async function claimReview(token, cfg, dedupKey, { staleMs = 900000, nowM
     content: Buffer.from(JSON.stringify({ key: dedupKey, ts: now })).toString('base64'),
     ...(sha ? { sha } : {}),
   });
-  const put = (payload) => fetch(`${API}${apiPath}`, {
+  const put = (payload) => githubRequest(`${API}${apiPath}`, {
     method: 'PUT',
     headers: { ...ghHeaders(token), 'Content-Type': 'application/json' },
     body: payload,
   });
   const created = await put(body()); // create-only: no sha → 201 if the file is new, 422 if it already exists
   if (created.status === 201) return true;
-  if (created.status !== 422) throw new Error(`claimReview ${dedupKey} -> ${created.status} ${await created.text()}`);
+  if (created.status !== 422) throw new GitHubApiError(created.status);
   // 422: a claim already exists. Take it over ONLY if stale (a prior run crashed after claiming, before posting).
   const existing = await gh(token, `${apiPath}?ref=${encodeURIComponent(cfg.stateBranch)}`);
   if (!existing?.sha) return false; // vanished between PUT and GET → treat as actively held (safe: skip)
@@ -169,7 +184,7 @@ export async function claimReview(token, cfg, dedupKey, { staleMs = 900000, nowM
   const taken = await put(body(existing.sha)); // stale → overwrite (CAS on the current blob sha)
   if (taken.status === 200 || taken.status === 201) return true;
   if (taken.status === 409 || taken.status === 422) return false; // lost the takeover race to another instance
-  throw new Error(`claimReview takeover ${dedupKey} -> ${taken.status} ${await taken.text()}`);
+  throw new GitHubApiError(taken.status);
 }
 
 // Best-effort release of a review claim after the review posts, so the claims dir stays near-empty. A failed
@@ -264,6 +279,10 @@ export async function getCommit(token, full, sha) {
   return gh(token, `/repos/${full}/git/commits/${encodeURIComponent(sha)}`);
 }
 // A comment in the PR conversation (issue comment) — "review not done, the LLM is unavailable".
+export async function getIssueComment(token, full, id) {
+  return gh(token, `/repos/${full}/issues/comments/${id}`);
+}
+
 export async function createIssueComment(token, full, prNumber, body) {
   return gh(token, `/repos/${full}/issues/${prNumber}/comments`, { method: 'POST', body: JSON.stringify({ body }) });
 }
@@ -283,6 +302,14 @@ export async function listReviews(token, full, prNumber) {
   return (await gh(token, `/repos/${full}/pulls/${prNumber}/reviews?per_page=100`)) || [];
 }
 // Top-level PR conversation comments (issue comments) — for the prior-review/thread grounding of every review.
+export async function findReview(token, full, prNumber, matches) {
+  for (let page = 1; ; page++) {
+    const reviews = await gh(token, `/repos/${full}/pulls/${prNumber}/reviews?per_page=100&page=${page}`);
+    if (!reviews) throw new GitHubApiError(404);
+    const found = reviews.find(matches);
+    if (found || reviews.length < 100) return found;
+  }
+}
 export async function listIssueComments(token, full, prNumber) {
   return (await gh(token, `/repos/${full}/issues/${prNumber}/comments?per_page=100`)) || [];
 }
@@ -300,7 +327,7 @@ export async function createReview(token, full, prNumber, { event, body, comment
   try {
     return await gh(token, `/repos/${full}/pulls/${prNumber}/reviews`, { method: 'POST', body: JSON.stringify(payload) });
   } catch (e) {
-    if (!payload.comments || !/->\s*422\b|line|position|diff/i.test(e.message)) throw e;
+    if (!payload.comments || e.status !== 422) throw e;
     delete payload.comments;
     return gh(token, `/repos/${full}/pulls/${prNumber}/reviews`, { method: 'POST', body: JSON.stringify(payload) });
   }
@@ -315,6 +342,7 @@ export async function createCheckRun(token, full, { name, headSha, conclusion, t
     });
     return true;
   } catch (e) {
+    if (e.rateLimited) throw e;
     console.warn(`createCheckRun(${name}) skipped: ${e.message}`);
     return false;
   }
@@ -326,6 +354,7 @@ export async function requestReviewers(token, full, prNumber, logins) {
     await gh(token, `/repos/${full}/pulls/${prNumber}/requested_reviewers`, { method: 'POST', body: JSON.stringify({ reviewers }) });
     return true;
   } catch (e) {
+    if (e.rateLimited) throw e;
     console.warn(`requestReviewers skipped: ${e.message}`);
     return false;
   }
@@ -344,7 +373,8 @@ async function listVars(token, path, warnings) {
     try {
       r = await gh(token, `${path}?per_page=30&page=${page}`);
     } catch (e) {
-      const status = Number(/-> (\d{3})/.exec(e.message)?.[1]);
+      const status = e.status;
+      if (e.rateLimited) throw e;
       if (status === 401 || status === 403) {
         warnings.push(`${path}: ${status} — variables unreadable, using defaults`);
         return out;
@@ -411,9 +441,9 @@ function webUrl(kind, full, arg, path = '') {
 
 const API_METHODS = {
   defaultBranch, latestSha, compare, repoSizeKB, getContents, fileContent, readme, treePaths,
-  ensureBranch, putFile, claimReview, releaseReview, ensurePR, mergeCardPR, requestReviewer, commitComment,
-  listPullFiles, getPull, getCommit, createIssueComment, addCommentReaction, openPullsForSha, listOpenPulls,
-  listReviews, listIssueComments, listReviewComments, createReview, createCheckRun, requestReviewers,
+  ensureBranch, putFile, compareAndSetFile, claimReview, releaseReview, ensurePR, mergeCardPR, requestReviewer, commitComment,
+  listPullFiles, getPull, getCommit, getIssueComment, createIssueComment, addCommentReaction, openPullsForSha, listOpenPulls,
+  listReviews, findReview, listIssueComments, listReviewComments, createReview, createCheckRun, requestReviewers,
   loadRepoMeta, listOrgRepos, listMergedPulls,
 };
 
@@ -422,6 +452,7 @@ export function createGithubForge({ appId, appKey, staticToken = null, webhookSe
   return {
     kind: 'github',
     ...API_METHODS,
+    isPrivateRepository: async (token, repo) => (await gh(token, '/repos/' + repo))?.private === true,
     // A base merge is checked with compare (three dots, with patch) — GitHub has it.
     supports: { baseMerge: true },
     webhook: { eventHeader: 'x-github-event', deliveryHeader: 'x-github-delivery', signatureHeader: 'x-hub-signature-256' },
