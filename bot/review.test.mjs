@@ -27,6 +27,7 @@ import { planGate } from './ac.mjs';
 import { generateKeyPairSync } from 'node:crypto';
 import { extractIntroducedIdentifiers, LlmError, llmErrorReason, isTerminalLlmStatus, grepRepo, buildDiffText } from './core.mjs';
 import { claimReview } from './forge/github.mjs';
+import { createInbox } from './ingest.mjs';
 import { mkdtempSync, writeFileSync as writeFileSyncT } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -928,6 +929,70 @@ const cleanMerge = (over = {}) => ({
   ok(parts.prompts.some((p) => p.includes('FINAL PASS OF A REVIEW IN PARTS')) && parts.llmCalls === 4, 'e2e parts: + one synthesis request');
   ok(review(parts)?.event === 'APPROVE' && !parts.out.result.coverage.unseen.length, 'e2e parts: every file seen → the approve stands');
   ok(partPrompts.every((p) => (p.match(/^### src\//gm) || []).length === 1), 'e2e parts: each part carries only its own file');
+  // ac: docs-bot-latest-head#AC-6
+  const inboxAttempts = [];
+  const scheduledRetries = [];
+  const partCalls = [];
+  let finishJob;
+  const finishedJob = new Promise((resolve) => { finishJob = resolve; });
+  const inbox = createInbox({
+    run: async (_job, attempt) => {
+      inboxAttempts.push(attempt);
+      const result = await run({ ...bigPr, llm: (prompt) => {
+        const file = /\[this part\] (src\/[^\s]+)/.exec(prompt)?.[1];
+        if (!file) return APPROVE_JSON;
+        partCalls.push(file);
+        if (file === 'src/b.js' && partCalls.filter((name) => name === file).length === 1) return '';
+        return APPROVE_JSON;
+      } });
+      finishJob(result);
+      return Boolean(result.threw);
+    },
+    setTimer: (_callback, delay) => scheduledRetries.push(delay),
+    clearTimer: () => {},
+    log: () => {},
+  });
+  inbox.push({ delivery: 'multipart-review' });
+  const recovered = await finishedJob;
+  await new Promise(setImmediate); // Let the inbox settle the job before checking its timers.
+  await inbox.drain();
+  ok(inboxAttempts.join(',') === '1' && !scheduledRetries.length && !recovered.threw,
+    'e2e malformed review: recovery stays within the first inbox attempt and schedules no delayed retry');
+  ok(partCalls.sort().join(',') === 'src/a.js,src/b.js,src/b.js,src/c.js',
+    'e2e malformed review: only the failed part calls the model again');
+  ok(recovered.llmCalls === 5 && recovered.posted.filter((p) => p.kind === 'review').length === 1 && review(recovered)?.event === 'APPROVE',
+    'e2e malformed review: recovery still synthesizes and publishes the review once');
+
+  const repairableDraft = '{"verdict":"approve","summary":"OK","comments":[],}';
+  const repair = await run({ ...bigPr, llm: (prompt) => {
+    if (prompt === repairableDraft) return APPROVE_JSON;
+    if (prompt.includes('[this part] src/b.js')) return repairableDraft;
+    return APPROVE_JSON;
+  } });
+  ok(!repair.threw && review(repair)?.event === 'APPROVE' && repair.llmCalls === 5
+    && repair.prompts.filter((p) => p === repairableDraft).length === 1
+    && repair.prompts.filter((p) => p.includes('[this part] src/b.js')).length === 1,
+    'e2e malformed review: a repairable response is reformatted without sending the diff again');
+
+  const changesDraft = repairableDraft.replace('approve', 'request_changes');
+  const untrustedRepair = await run({ ...bigPr, llm: (prompt) => {
+    if (prompt === changesDraft) return APPROVE_JSON;
+    if (!prompt.includes('[this part] src/b.js')) return APPROVE_JSON;
+    return changesDraft;
+  } });
+  ok(!untrustedRepair.threw && untrustedRepair.out.results[0].outcome === 'review_incomplete' && !review(untrustedRepair)
+    && untrustedRepair.prompts.filter((p) => p.includes('[this part] src/b.js')).length === 2,
+    'e2e malformed review: a repair cannot turn a request for changes into an approval');
+
+  const exhausted = await run({ ...bigPr, llm: (prompt) => prompt.includes('[this part] src/b.js') ? '{}' : APPROVE_JSON });
+  ok(!exhausted.threw && exhausted.out.results[0].outcome === 'review_incomplete'
+    && exhausted.out.results[0].failedParts.join(',') === '2' && !review(exhausted),
+    'e2e malformed review: exhausted part recovery acknowledges an incomplete review without publishing a verdict');
+  ok(exhausted.llmCalls === 5 && exhausted.prompts.filter((p) => p.includes('[this part] src/b.js')).length === 3
+    && exhausted.prompts.filter((p) => /\[this part\] src\/[ac]\.js/.test(p)).length === 2
+    && exhausted.posted.some((p) => p.kind === 'comment' && p.body.includes('Review incomplete:')),
+    'e2e malformed review: bounded local recovery lets the other parts finish and reports the failed part');
+
   const finding = JSON.stringify({ verdict: 'request_changes', summary: 'Bug.\n\nVerdict: changes required.', comments: [{ path: 'src/b.js', line: 3, body: 'bug', severity: 'major', confidence: 95 }] });
   const keepAll = JSON.stringify({ keep: [0], drop: [] });
   const oneBad = await run({ ...bigPr, command: true, llm: (u) => (u.includes('FINDINGS TO VERIFY') ? keepAll : u.includes('[this part] src/b.js') ? finding : APPROVE_JSON) });

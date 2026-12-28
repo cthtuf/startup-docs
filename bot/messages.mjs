@@ -55,6 +55,7 @@ const ru = {
   'review.notDocsPr': ({ kinds }) => `Ревью не выполнено: этот репозиторий ревьюит только документы (${kinds}), а PR не меняет ни одного из них. Нужен человек-ревьюер.`,
   'review.llmUnavailable': ({ reason, command }) => `Ревью не выполнено: LLM недоступна (\`${reason}\`). Повторить: \`${command}\``,
   'review.llmNoResponse': 'нет ответа',
+  'review.incomplete': ({ parts, command }) => `Ревью не завершено: модель не вернула корректный результат для частей ${parts}. Повторить ревью: \`${command}\``,
   // The plan merge gate and AC coverage (ac.mjs) — deterministic findings, the bot enforces them.
   'review.planGateNotInMirror': 'нет в зеркале',
   'review.planGateBlock': ({ path, items, source }) =>
@@ -157,6 +158,7 @@ const en = {
   'review.notDocsPr': ({ kinds }) => `Review not done: this repository reviews only documents (${kinds}), and this PR changes none of them. A human reviewer is needed.`,
   'review.llmUnavailable': ({ reason, command }) => `Review not done: the LLM is unavailable (\`${reason}\`). Retry: \`${command}\``,
   'review.llmNoResponse': 'no response',
+  'review.incomplete': ({ parts, command }) => `Review incomplete: the model returned no valid result for parts ${parts}. Retry the review with \`${command}\`.`,
   // The plan merge gate and AC coverage (ac.mjs) — deterministic findings, the bot enforces them.
   'review.planGateNotInMirror': 'not in the mirror',
   'review.planGateBlock': ({ path, items, source }) =>
