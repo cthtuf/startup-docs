@@ -19,6 +19,7 @@
     "test:settings": "node repo-settings.test.mjs",
     "test:telemetry": "node telemetry.test.mjs",
     "test:llm": "node llm.test.mjs",
+    "test:review-queue": "node review-queue.test.mjs",
     "test:ingest": "node ingest.test.mjs",
     "test:redeliver": "node redeliver.test.mjs",
     "test:i18n": "node i18n.test.mjs",

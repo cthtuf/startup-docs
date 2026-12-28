@@ -20,7 +20,12 @@ import { CONFIG, brand } from './config.mjs';
 import { createForge } from './forge/index.mjs';
 import { isBotUser } from './forge/common.mjs';
 import { makeLlm, syncRepoRange, LlmError } from './core.mjs';
-import { handleReviewGate, handleReviewCommand } from './review.mjs';
+import { DEFAULT_COMMAND, handleReviewGate, handleReviewCommand, resolveReviewJobs, runQueuedReview } from './review.mjs';
+import { withLlmBalanceRetry } from './review-balance.mjs';
+import { openReviewQueue, reviewDelivery } from './review-queue.mjs';
+import { withReviewSignal } from './review-execution.mjs';
+import { createSharedReviewState } from './review-shared-state.mjs';
+import { configureGitHubRateGate, GitHubApiError } from './forge/github-rate.mjs';
 import { cardEnabled, sameOrg } from './repo-settings.mjs';
 import { runSweep } from './sweep.mjs';
 import {
@@ -33,7 +38,7 @@ import { t } from './i18n.mjs';
 // Bridges first, so every existing console line and every GitHub/LiteLLM call inside a trace is captured.
 installConsoleBridge();
 installFetchTracing();
-initTelemetry();
+
 
 const cfg = CONFIG; // config.json + config.local.json (config.mjs)
 // Without an org nothing is in scope (every event would be «outside org») — fail at start, not silently.
@@ -44,6 +49,17 @@ const PORT = process.env.PORT || 8080;
 // GitHub (App) or Forgejo (the bot user's token) — by FORGE; past this point the core does not tell them apart.
 const forge = createForge();
 const hook = forge.webhook;
+const queuePath = process.env[cfg.ingest.reviewQueuePathEnv];
+const reviewQueue = queuePath && await openReviewQueue(queuePath, { maxQueued: cfg.ingest?.maxQueued });
+const sharedRepo = process.env.BOT_REVIEW_STATE_REPO;
+const sharedReview = sharedRepo && createSharedReviewState({
+  forge, repo: sharedRepo, branch: process.env.BOT_REVIEW_STATE_BRANCH || cfg.stateBranch,
+});
+if (reviewQueue && forge.kind === 'github') configureGitHubRateGate(reviewQueue);
+initTelemetry({
+  reviewMetrics: reviewQueue ? () => reviewQueue.metrics() : null,
+  reviewMetricsPrefix: cfg.ingest.reviewMetricsPrefix,
+});
 const llm = makeLlm({
   base: process.env.LLM_BASE_URL,
   key: process.env.LLM_API_KEY,
@@ -77,6 +93,11 @@ const verifyLlm = makeLlm({
   model: process.env.REVIEW_VERIFY_MODEL || process.env.LLM_MODEL,
   timeoutMs: cfg.review?.requestTimeoutMs ?? 570000,
 });
+
+// A single wrapper per model owns the recovery probe for durable reviews.
+const durableReviewLlm = reviewQueue
+  ? withLlmBalanceRetry(reviewLlm, reviewQueue, process.env.REVIEW_LLM_MODEL || process.env.LLM_MODEL)
+  : reviewLlm;
 
 // cfg — a copy of the config for this message (with its repo settings), not the module one: jobs run in parallel.
 async function handlePush(payload, cfg) {
@@ -210,15 +231,36 @@ async function processEvent(event, payload, s, { lastAttempt, delivery }) {
     s.setAttributes({ 'bot.outcome': outcome });
     return false;
   }
-  const out = await dispatch(event, payload, mcfg, lastAttempt);
+  const out = await dispatch(event, payload, mcfg, lastAttempt, delivery);
   console.log(JSON.stringify(out));
   s.setAttributes({ 'bot.outcome': outcomeOf(out) });
   return false;
 }
 
-function dispatch(event, payload, mcfg, lastAttempt) {
+async function dispatchShared({ event, payload, cfg, lastAttempt, delivery }) {
+  const results = [];
+  let stateError;
+  for (const job of await resolveReviewJobs({ forge, cfg, event, payload })) {
+    try {
+      results.push(await sharedReview.run(job, { lastAttempt, delivery },
+        () => runQueuedReview({ forge, cfg, job, llm: reviewLlm, verifyLlm, lastAttempt })));
+    } catch (error) {
+      stateError ??= error;
+    }
+  }
+  if (stateError) throw stateError;
+  return { results };
+}
+
+function dispatch(event, payload, mcfg, lastAttempt, delivery) {
   const common = { payload, llm: reviewLlm, verifyLlm, cfg: mcfg, forge, lastAttempt };
   if (event === 'push') return handlePush(payload, mcfg);
+  if (sharedReview && ['workflow_run', 'pull_request', 'issue_comment'].includes(event)) {
+    if (event === 'issue_comment' && !String(payload.comment?.body ?? '').trim().startsWith(mcfg.review?.command || DEFAULT_COMMAND)) {
+      return { ignored: 'not a review command' };
+    }
+    return dispatchShared({ ...common, event, delivery });
+  }
   if (event === 'workflow_run' || event === 'pull_request') return handleReviewGate({ event, ...common });
   // A review command (review.command) comment on a PR → forced re-review with the human's extra context.
   if (event === 'issue_comment') return handleReviewCommand(common);
@@ -254,11 +296,73 @@ function outcomeOf(out) {
 }
 const resultOutcome = (r) => r.skipped ? `skipped: ${r.skipped}` : r.outcome || `reviewed: ${r.verdict}`;
 
+// The direct webhook has already passed HMAC validation before createInbox invokes this callback.
+function persistReview(job) {
+  let original = job.payload;
+  if (!original) {
+    try {
+      original = JSON.parse(Buffer.from(JSON.parse(job.body).body, 'base64').toString());
+    } catch {
+      return null;
+    }
+  }
+  const { event, payload } = forge.normalizeEvent(job.event, original);
+  if (!sameOrg(payload.repository?.owner?.login, cfg.org) || !forge.inScope(payload.repository)) return null;
+  if (event === 'issue_comment' && !String(payload.comment?.body ?? '').trim().startsWith(cfg.review?.command || DEFAULT_COMMAND)) {
+    return null;
+  }
+  return reviewDelivery(event, payload, job.delivery);
+}
+
+async function runDurable(job, lastAttempt) {
+  try {
+    const repo = job.payload?.repository ?? { name: job.full.split('/')[1], owner: { login: cfg.org } };
+    const { mcfg } = await repoConfig(job.event ?? 'pull_request', { repository: repo });
+    if (!mcfg) return false;
+    if (job.payload) {
+      const resolved = await resolveReviewJobs({ forge, cfg: mcfg, event: job.event, payload: job.payload });
+      const current = [];
+      for (const candidate of resolved) {
+        const expectedTask = reviewQueue.current(candidate);
+        const token = await forge.tokenFor(candidate.full);
+        const pr = await forge.getPull(token, candidate.full, candidate.prNumber);
+        if (pr?.state === 'open' && !pr.draft && pr.head?.sha === candidate.headSha) {
+          current.push({ ...candidate, expectedTask });
+        }
+      }
+      const admitted = reviewQueue.replace(job.id, current);
+      if (admitted.includes('changed')) {
+        return { deferred: { until: Date.now(), preserveAttempt: true } };
+      }
+      console.log(JSON.stringify({ at: 'review_admission', accepted: admitted.filter((state) => state === 'accepted').length,
+        duplicate: admitted.filter((state) => state === 'duplicate').length, stale: resolved.length - current.length }));
+    } else {
+      const outcome = await withReviewSignal(job.signal, () => runQueuedReview({ forge, cfg: mcfg, job, queue: reviewQueue, llm: durableReviewLlm, verifyLlm, lastAttempt }));
+      console.log(JSON.stringify({ at: 'review_result', job: job.id, repo: job.full, pr: job.prNumber, sha: job.headSha, ...outcome }));
+    }
+    return false;
+  } catch (error) {
+    if (job.signal?.aborted) return false;
+    if (error.rateLimited || error.deferred) {
+      return { deferred: { until: error.until, rateLimited: Boolean(error.rateLimited), reason: error.deferReason, preserveAttempt: true } };
+    }
+    const terminal = error instanceof GitHubApiError && error.status === 403;
+    console.warn(JSON.stringify({ at: 'review_attempt_failed', status: error instanceof GitHubApiError ? error.status : undefined, terminal }));
+    return !terminal;
+  }
+}
+
 // Process queue for direct webhooks (kubernetes runtime). One trace per job, as for a YMQ message.
 const inbox = createInbox({
   concurrency: cfg.ingest?.concurrency ?? 2,
   maxQueued: cfg.ingest?.maxQueued ?? 200,
   retryDelaysMs: cfg.ingest?.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS,
+  reviewQueue,
+  persistReview: reviewQueue ? persistReview : null,
+  onStorageFailure() {
+    process.exitCode = 1;
+    process.emit('SIGTERM');
+  },
   run: (job, attempt) => {
     const lastAttempt = lastInboxAttempt(attempt, cfg.ingest?.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS);
     return span('queue.message', {
@@ -266,7 +370,8 @@ const inbox = createInbox({
       'github.delivery': job.delivery,
       'ingest.attempt': attempt,
       'queue.last_attempt': lastAttempt,
-    }, (s) => (job.payload ? handleSweepJob(job, s, { lastAttempt }) : handleMessage(job.body, s, { lastAttempt })));
+    }, (s) => job.durable ? runDurable(job, lastAttempt)
+      : job.payload ? handleSweepJob(job, s, { lastAttempt }) : handleMessage(job.body, s, { lastAttempt }));
   },
 });
 
@@ -278,10 +383,14 @@ const server = http.createServer(createRequestHandler({
 // Sweep (sweep.mjs): every sweep.intervalMs it queues open PRs without a bot review on the current head — this
 // brings back events lost on a pod restart, and on Forgejo, which has no redelivery, it is the only way.
 // kubernetes runtime only: in serverless the container is frozen between calls.
+if (reviewQueue) setInterval(() => {
+  try { reviewQueue.prune(); } catch { console.warn('review queue cleanup failed'); }
+}, 60 * 60_000).unref();
+
 if (cfg.sweep?.enabled) {
-  const tick = () => span('sweep', () => runSweep({ forge, cfg, enqueue: (job) => inbox.push(job) }))
+  const tick = () => span('sweep', () => runSweep({ forge, cfg, enqueue: inbox.accept, knownHead: reviewQueue?.knownHead }))
     .then((r) => console.log(JSON.stringify({ at: 'sweep', ...r })))
-    .catch((e) => console.error('docs-bot: sweep failed:', e));
+    .catch((e) => { if (!e.rateLimited) console.error('docs-bot: sweep failed:', e); });
   setInterval(tick, cfg.sweep.intervalMs ?? 900000).unref();
 }
 
@@ -292,9 +401,10 @@ process.once('SIGTERM', async () => {
   console.log(JSON.stringify({ at: 'shutdown', queued: inbox.queued, running: inbox.running }));
   await inbox.drain();
   await flush().catch(() => {});
+  if (reviewQueue) reviewQueue.close();
   // Do not wait for keep-alive connections: the queue is empty, there is nothing left to answer.
   server.close();
-  process.exit(0);
+  process.exit(process.exitCode || 0);
 });
 
 server.listen(PORT, () => console.log(`${brand().userAgent} listening on :${PORT}`));

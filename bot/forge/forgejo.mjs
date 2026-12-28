@@ -145,7 +145,7 @@ export function createForgejoForge({ url, token, webhookSecret, botLogin, public
     if (init.body) headers['Content-Type'] = 'application/json';
     const r = await fetchImpl(`${base}/api/v1${path}`, { ...init, headers: { ...headers, ...(init.headers || {}) } });
     if (r.status === 404) return null;
-    if (!r.ok) throw new Error(`FJ ${path} -> ${r.status} ${await r.text()}`);
+    if (!r.ok) throw Object.assign(new Error(`Forgejo API -> ${r.status}`), { status: r.status });
     if (r.status === 204) return {};
     return as === 'text' ? r.text() : r.json();
   }
@@ -153,11 +153,13 @@ export function createForgejoForge({ url, token, webhookSecret, botLogin, public
   const q = (s) => encodeURIComponent(s);
 
   // All pages of a list (`limit`), at most MAX_PAGES.
-  async function pages(path) {
+  async function pages(path, { required = false } = {}) {
     const out = [];
     const sep = path.includes('?') ? '&' : '?';
     for (let page = 1; page <= MAX_PAGES; page++) {
-      const batch = (await call(`${path}${sep}limit=${PAGE}&page=${page}`)) || [];
+      const response = await call(`${path}${sep}limit=${PAGE}&page=${page}`);
+      if (response == null && required) throw Object.assign(new Error('Forgejo review list unavailable'), { status: 404 });
+      const batch = response || [];
       out.push(...batch);
       if (batch.length < PAGE) break;
     }
@@ -223,6 +225,20 @@ export function createForgejoForge({ url, token, webhookSecret, botLogin, public
       else await send(apiPath, 'POST', body);
     },
 
+    isPrivateRepository: async (_t, repo) => (await call('/repos/' + repo))?.private === true,
+    async compareAndSetFile(_t, repo, branch, path, version, content) {
+      try {
+        await send('/repos/' + repo + '/contents/' + encodeURI(path), version ? 'PUT' : 'POST', {
+          message: 'Update review state [skip ci]', branch, content: Buffer.from(content).toString('base64'),
+          ...(version ? { sha: version } : {}),
+        });
+        return true;
+      } catch (error) {
+        if ([400, 409, 422].includes(error.status)) return false;
+        throw error;
+      }
+    },
+
     claimReview: async (_t, _cfg, key) => claims.claim(key),
     releaseReview: async (_t, _cfg, key) => claims.release(key),
 
@@ -257,6 +273,7 @@ export function createForgejoForge({ url, token, webhookSecret, botLogin, public
     listPullFiles: async (_t, full, n) => parseUnifiedDiff(await call(`/repos/${full}/pulls/${n}.diff`, {}, 'text')),
     getPull: (_t, full, n) => call(`/repos/${full}/pulls/${n}`),
     getCommit: (_t, full, sha) => call(`/repos/${full}/git/commits/${q(sha)}`),
+    getIssueComment: (_t, full, id) => call(`/repos/${full}/issues/comments/${id}`),
     createIssueComment: (_t, full, n, body) => send(`/repos/${full}/issues/${n}/comments`, 'POST', { body }),
     addCommentReaction: (_t, full, id, content) => send(`/repos/${full}/issues/comments/${id}/reactions`, 'POST', { content }),
     async openPullsForSha(_t, full, sha) {
@@ -265,6 +282,10 @@ export function createForgejoForge({ url, token, webhookSecret, botLogin, public
     },
     listOpenPulls: (_t, full) => pages(`/repos/${full}/pulls?state=open`),
     listReviews: async (t, full, n) => (await rawReviews(t, full, n)).filter((r) => !NOT_A_REVIEW.has(r.state)).map(normalizeReview),
+    findReview: async (_t, full, n, matches) => {
+      const reviews = await pages(`/repos/${full}/pulls/${n}/reviews`, { required: true });
+      return reviews.filter((r) => !NOT_A_REVIEW.has(r.state)).map(normalizeReview).find(matches);
+    },
     listIssueComments: async (_t, full, n) => (await call(`/repos/${full}/issues/${n}/comments`)) || [],
     // Forgejo has no flat list of a PR's inline comments — collect them per review that has comments.
     async listReviewComments(t, full, n) {
@@ -280,7 +301,7 @@ export function createForgejoForge({ url, token, webhookSecret, botLogin, public
       try {
         return await postReview(full, n, payload);
       } catch (e) {
-        if (!payload.comments || !/->\s*422\b|line|position|diff/i.test(e.message)) throw e;
+        if (!payload.comments || e.status !== 422) throw e;
         delete payload.comments;
         return postReview(full, n, payload);
       }

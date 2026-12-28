@@ -7,7 +7,9 @@
 // request with the AbortController timeout (the fix for UND_ERR_HEADERS_TIMEOUT on long reasoning reviews).
 
 import './test-env.mjs'; // template defaults, not the fork's config.local.json
-import { makeLlm, LlmError } from './core.mjs';
+import { makeLlm, LlmError, isLlmBalanceError } from './core.mjs';
+
+import { withReviewSignal } from './review-execution.mjs';
 
 let failures = 0;
 const ok = (cond, msg) => { console.log(`${cond ? '✓' : '✗'} ${msg}`); if (!cond) failures++; };
@@ -82,6 +84,26 @@ await withFetch(
   },
 );
 
+// ac: docs-bot-latest-head#AC-4
+{
+  const controller = new AbortController();
+  const reason = new Error('Review superseded');
+  let fetches = 0;
+  await withFetch(
+    (_url, { signal }) => new Promise((_resolve, reject) => {
+      fetches++;
+      controller.abort(reason);
+      reject(signal.reason);
+    }),
+    async () => {
+      const client = makeLlm({ base: 'http://x/v1', key: 'k', model: 'm' });
+      const failure = await withReviewSignal(controller.signal, () => client('s', 'u').catch((e) => e));
+      const denied = await withReviewSignal(controller.signal, () => client('s', 'u').catch((e) => e));
+      ok(failure === reason && denied === reason && fetches === 1, 'superseding aborts a provider request and prevents the next one');
+    },
+  );
+}
+
 // 6) Typed errors: 402 → terminal LlmError with a short reason; 503 / 429 → transient; timeout → transient.
 for (const [status, terminal] of [[401, true], [402, true], [403, true], [429, false], [500, false], [503, false]]) {
   await withFetch(
@@ -94,6 +116,22 @@ for (const [status, terminal] of [[401, true], [402, true], [403, true], [429, f
       if (status === 402) ok(err?.reason === '402 Insufficient Balance', `402 reason is short (got ${err?.reason})`);
     },
   );
+}
+for (const [status, text, expected] of [
+  [402, 'Insufficient Balance', true],
+  [402, '{"error":{"message":"DeepseekException - Insufficient Balance. Received Model Group=review"}}', true],
+  [402, '{"error":{"message":"Virtual key budget exceeded"}}', false],
+  [402, 'BudgetExceededError: Insufficient Balance', false],
+  [403, 'Insufficient Balance', false],
+]) {
+  await withFetch(async () => ({ ok: false, status, text: async () => text }), async () => {
+    try {
+      await makeLlm({ base: 'http://x/v1', key: 'test', model: 'm' })('s', 'u');
+      ok(false, 'the HTTP error must propagate');
+    } catch (error) {
+      ok(isLlmBalanceError(error) === expected, `only confirmed balance refusals are deferred (${status}, ${expected})`);
+    }
+  });
 }
 await withFetch(
   (url, opts) => new Promise((_, reject) => {

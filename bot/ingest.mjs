@@ -42,16 +42,40 @@ export function createInbox({
   log = logJson,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
+  reviewQueue,
+  persistReview,
+  pollMs = 1000,
+  onStorageFailure = () => {},
 }) {
   const queue = [];
   const timers = new Map(); // retry timer → job
   let running = 0;
+  let admitting = false;
   let draining = false;
+  let storageFailed = false;
+  let preferReview = true;
+  let poll;
   let idle = null; // resolves the drain() promise when the last worker finishes
 
   const drop = (item, reason) => log({ at: 'dropped', delivery: item.job.delivery, attempt: item.attempt, reason });
 
+  function storageFailure() {
+    if (storageFailed) return;
+    storageFailed = true;
+    log({ at: 'review_queue_storage_error' });
+    onStorageFailure();
+  }
+
   function settle(item, retry) {
+    if (item.job.durable) {
+      if (item.job.signal?.aborted) return reviewQueue.finish(item.job.id);
+      if (retry?.deferred) return reviewQueue.retry(item.job.id, retry.deferred);
+      if (retry && item.attempt <= retryDelaysMs.length) {
+        return reviewQueue.retry(item.job.id, { until: Date.now() + retryDelaysMs[item.attempt - 1] });
+      }
+      if (retry) log({ at: 'dead', delivery: item.job.id, attempts: item.attempt });
+      return reviewQueue.finish(item.job.id);
+    }
     if (!retry) return;
     if (item.attempt > retryDelaysMs.length) {
       log({ at: 'dead', delivery: item.job.delivery, attempts: item.attempt });
@@ -66,8 +90,9 @@ export function createInbox({
     timers.set(t, next);
   }
 
-  function start(item) {
-    running++;
+  function start(item, admission = false) {
+    if (admission) admitting = true;
+    else running++;
     Promise.resolve()
       .then(() => run(item.job, item.attempt))
       .catch((e) => {
@@ -75,15 +100,39 @@ export function createInbox({
         return true;
       })
       .then((retry) => settle(item, retry))
+      .catch(() => {
+        // A failed commit cannot acknowledge a durable job. Restart and reclaim it from disk.
+        storageFailure();
+      })
       .finally(() => {
-        running--;
+        if (admission) admitting = false;
+        else running--;
         pump();
       });
   }
 
   function pump() {
-    while (!draining && running < concurrency && queue.length) start(queue.shift());
-    if (draining && running === 0 && idle) idle();
+    while (!draining && !storageFailed && running < concurrency) {
+      let item;
+      try {
+        item = preferReview ? reviewQueue?.claim() ?? queue.shift() : queue.shift() ?? reviewQueue?.claim();
+      } catch {
+        storageFailure();
+      }
+      if (!item) break;
+      preferReview = !item.job.durable;
+      start(item);
+    }
+    // Head changes must be admitted even while all review workers are busy.
+    if (!draining && !storageFailed && !admitting && running >= concurrency && reviewQueue) {
+      try {
+        const item = reviewQueue.claim({ transportOnly: true });
+        if (item) start(item, true);
+      } catch {
+        storageFailure();
+      }
+    }
+    if (draining && running === 0 && !admitting && idle) idle();
   }
 
   function enqueue(item) {
@@ -92,14 +141,31 @@ export function createInbox({
     pump();
   }
 
+  function accept(job) {
+    if (draining || storageFailed) return 'full';
+    const durable = persistReview?.(job);
+    if (durable) {
+      try {
+        const status = reviewQueue.acceptEvent(durable);
+        if (status === 'accepted') pump();
+        return status;
+      } catch {
+        log({ at: 'review_queue_storage_error' });
+        return 'full';
+      }
+    }
+    if (queue.length >= maxQueued) return 'full';
+    enqueue({ job, attempt: 1 });
+    return 'accepted';
+  }
+
+  if (reviewQueue) poll = setInterval(pump, pollMs).unref();
   return {
-    push(job) {
-      if (draining || queue.length >= maxQueued) return false;
-      enqueue({ job, attempt: 1 });
-      return true;
-    },
+    push(job) { return accept(job) !== 'full'; },
+    accept,
     drain() {
       draining = true;
+      clearInterval(poll);
       for (const item of queue.splice(0)) drop(item, 'shutdown');
       for (const [t, item] of timers) {
         clearTimer(t);
@@ -111,7 +177,7 @@ export function createInbox({
         pump();
       });
     },
-    get draining() { return draining; },
+    get draining() { return draining || storageFailed; },
     get queued() { return queue.length; },
     get running() { return running; },
   };

@@ -26,7 +26,8 @@
   "skip": { "maxChangedFiles": 60, "maxDiffLines": 3000 },
   "card": { "enabled": true, "autoMerge": true, "mergeMethod": "merge" },
   "vars": { "prefix": "DOCS_BOT_", "fallbackPrefixes": [] },
-  "ingest": { "concurrency": 6, "maxQueued": 200, "retryDelaysMs": [60000, 300000], "maxReceiveCount": 5 },
+  "ingest": { "concurrency": 6, "maxQueued": 200, "retryDelaysMs": [60000, 300000], "maxReceiveCount": 5,
+    "reviewQueuePathEnv": "BOT_REVIEW_QUEUE_DB_PATH", "reviewMetricsPrefix": "doc_bot" },
   "sweep": { "enabled": false, "intervalMs": 900000 },
   "clone": { "enabled": true, "maxRepoKB": 500000, "maxFileBytes": 12000, "maxTotalBytes": 120000 },
   "review": {

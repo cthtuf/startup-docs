@@ -41,7 +41,7 @@ const botReview = (sha) => ({ commit_id: sha, state: 'COMMENTED', user: { login:
 {
   const repo = { name: 'web', full_name: 'acme/web', owner: { login: 'acme' } };
   const job = sweepJob(repo, pr(1, { sha: 'abcdef0123456789' }));
-  ok(job.event === 'pull_request' && job.delivery === 'sweep:acme/web#1@abcdef012345' && !job.body, 'sweepJob: a job with a payload (no signed body), the delivery is visible in the logs');
+  ok(job.event === 'pull_request' && job.delivery === 'sweep:acme/web#1@abcdef0123456789' && !job.body, 'sweepJob: the delivery key includes the full head SHA');
   const g = reviewGateDecision({ event: job.event, payload: job.payload, cfg: { org: 'acme', review: { enabled: true, botLogin: BOT }, repos: {} } });
   ok(g.ok && g.n.headSha === 'abcdef0123456789' && g.n.prRefs[0].number === 1, 'sweepJob: the review gate accepts the event (synchronize, head SHA, PR number)');
   const sync = sweepJob(repo, pr(2, { ref: 'sync/upstream-2026-12-01' }));
@@ -66,6 +66,10 @@ const botReview = (sha) => ({ commit_id: sha, state: 'COMMENTED', user: { login:
   ok(!calls.includes('pulls acme/off'), 'runSweep: a repo with review off is not walked');
   ok(queued.map((j) => j.delivery.split('@')[0]).join() === 'sweep:acme/web#1,sweep:acme/web#3', 'runSweep: queued — PRs without a bot review on head');
   ok(calls[0] === 'token acme/docs' && queued[0].payload.repository.owner.login === 'acme', 'runSweep: one token per pass; the event carries the organization repo');
+  // ac: docs-bot-latest-head#AC-10
+  const seen = await runSweep({ forge, cfg, knownHead: ({ prNumber }) => prNumber === 1,
+    enqueue: (job) => job.payload.pull_request.number === 3 ? 'duplicate' : 'accepted' });
+  ok(seen.queued === 1 && seen.dropped === 0, 'runSweep: known and concurrently admitted heads do not inflate queue counts');
 }
 
 console.log(`\n${failures ? `FAIL (${failures} failed)` : 'PASS — sweep'}`);
